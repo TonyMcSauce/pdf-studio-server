@@ -421,6 +421,63 @@ app.post('/redact/apply', checkApiKey, rateLimit, upload.single('file'), (req, r
   });
 });
 
+// ── Edit PDF (the workspace): find editable lines, then apply edits and redactions ──
+// One helper for both routes. `mode` is 'edit-lines' or 'edit-apply', chosen by our own route, never by the caller.
+function runEditJob(req, res, mode) {
+  if (!req.file) return res.status(400).json({ ok: false, error: 'No file uploaded.' });
+  if (req.file.mimetype !== 'application/pdf') return res.status(400).json({ ok: false, error: 'PDF files only.' });
+
+  const apply = mode === 'edit-apply';
+  let job = null;
+  if (apply) {
+    try {
+      const edits = JSON.parse(req.body.edits || '[]'), redactions = JSON.parse(req.body.redactions || '[]');
+      if (!Array.isArray(edits) || !Array.isArray(redactions)) throw new Error('not lists');
+      job = { edits, redactions };
+    } catch (_) { return res.status(400).json({ ok: false, error: 'Invalid edits or redactions payload.' }); }
+  }
+
+  const tmpDir  = fs.mkdtempSync(path.join(os.tmpdir(), 'pdfeditjob-'));
+  const inFile  = path.join(tmpDir, 'input.pdf');
+  const outFile = path.join(tmpDir, apply ? 'output.pdf' : 'lines.json');
+  fs.writeFileSync(inFile, req.file.buffer);
+  const args = [path.join(__dirname, 'convert.py'), mode, inFile, outFile];
+  if (apply) { const jobFile = path.join(tmpDir, 'job.json'); fs.writeFileSync(jobFile, JSON.stringify(job)); args.push(jobFile); }
+
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Transfer-Encoding', 'chunked');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.flushHeaders();
+  const heartbeat = setInterval(() => { try { res.write(' '); } catch (_) { clearInterval(heartbeat); } }, 5000);
+
+  execFile('python3', args, { timeout: apply ? 120000 : 60000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
+    clearInterval(heartbeat);
+    if (err || !fs.existsSync(outFile)) {
+      console.error(`[${mode}] ${stderr?.trim() || err?.message || 'failed'}`);
+      cleanup(tmpDir);
+      res.end(JSON.stringify({ ok: false, error: friendlyError(stderr, err) }));
+      return;
+    }
+    try {
+      if (!apply) {
+        const lines = fs.readFileSync(outFile, 'utf-8');
+        cleanup(tmpDir);
+        res.end(`{"ok":true,"result":${lines}}`);                 // already a JSON object, so it is spliced in, not double encoded
+      } else {
+        const bytes = fs.readFileSync(outFile), report = fs.readFileSync(outFile + '.report.json', 'utf-8');
+        cleanup(tmpDir);
+        res.end(`{"ok":true,"filename":"edited.pdf","mime":"application/pdf","data":"${bytes.toString('base64')}","report":${report}}`);
+      }
+    } catch (e) {
+      cleanup(tmpDir);
+      res.end(JSON.stringify({ ok: false, error: e.message }));
+    }
+  });
+}
+app.post('/edit-pdf/lines', checkApiKey, rateLimit, upload.single('file'), (req, res) => runEditJob(req, res, 'edit-lines'));
+app.post('/edit-pdf/apply', checkApiKey, rateLimit, upload.single('file'), (req, res) => runEditJob(req, res, 'edit-apply'));
+
 // ── Start ─────────────────────────────────────────────────────────────────
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, '0.0.0.0', () => {

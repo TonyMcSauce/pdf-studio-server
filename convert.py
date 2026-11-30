@@ -10,6 +10,8 @@ Usage:
   python3 convert.py extract-text    input.pdf output.json
   python3 convert.py apply-text-edits input.pdf output.pdf edits.json
   python3 convert.py redact          input.pdf output.pdf redactions.json
+  python3 convert.py edit-lines      input.pdf output.json
+  python3 convert.py edit-apply      input.pdf output.pdf job.json   (job.json: {"edits": [...], "redactions": [...]}; the report goes to output.pdf.report.json)
 """
 import sys
 import os
@@ -568,6 +570,19 @@ if __name__ == '__main__':
         elif mode == 'redact':
             redactions_path = sys.argv[4]
             redact_apply(inp, out, redactions_path)
+        elif mode == 'edit-lines':
+            import edit_engine
+            with open(out, 'w', encoding='utf-8') as f:
+                json.dump(edit_engine.extract_lines(inp), f)
+            print(f"OK: {out}")
+        elif mode == 'edit-apply':
+            import edit_engine
+            with open(sys.argv[4], 'r', encoding='utf-8') as f:
+                job = json.load(f)
+            report = edit_engine.apply_edit_job(inp, out, job.get('edits') or [], job.get('redactions') or [])
+            with open(out + '.report.json', 'w', encoding='utf-8') as f:
+                json.dump(report, f)
+            print(f"OK: {out}")
         else:
             print(f"Unknown mode: {mode}", file=sys.stderr)
             sys.exit(1)
