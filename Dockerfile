@@ -10,6 +10,8 @@ RUN apt-get update && \
       build-essential \
       libmupdf-dev \
       fonts-liberation \
+      fonts-crosextra-carlito \
+      fonts-crosextra-caladea \
       fonts-dejavu \
       fontconfig \
       --no-install-recommends && \
@@ -21,6 +23,6 @@ WORKDIR /app
 COPY package.json .
 RUN npm install --production
 COPY server.js friendly-error.js .
-COPY convert.py .
+COPY convert.py edit_engine.py .
 EXPOSE 3000
 CMD ["node", "server.js"]
