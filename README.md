@@ -22,6 +22,8 @@ Each page becomes one slide. Lines of text become real, editable text boxes in t
 
 A deck has one slide size: the first page's. Pages of other sizes are scaled to fit and centered.
 
+A few things deliberately stay in the picture instead of becoming text boxes: text that is slanted or vertical (watermarks, rotated labels), form field values, and any line it overlaps. A scanned PDF's hidden text layer is ignored. If a page cannot be converted with editable text, it becomes a plain picture, and files over 150 pages are asked to be split first.
+
 ## Deploy on Render
 
 The service is built from the `Dockerfile`, which installs Node, Python and the Python tools the conversions use (pdf2docx, openpyxl, python-pptx and pikepdf). Create a Web Service on Render from this repository using the Docker runtime. The first deploy takes a few minutes.
@@ -37,7 +39,7 @@ Copy the service URL into `CFG.SERVER_URL` in `js/core.js` in the PDF Studio fro
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v
+npm test
 ```
 
-They need `pymupdf`, `python-pptx` and `pikepdf` installed with pip.
+This runs the Node tests for the error messages and the Python tests for the conversions. The Python tests need `pymupdf`, `python-pptx` and `pikepdf` installed with pip.

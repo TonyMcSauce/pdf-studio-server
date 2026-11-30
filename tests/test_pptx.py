@@ -94,6 +94,8 @@ class HelperTests(unittest.TestCase):
         rows = [
             ('ABCDEF+Arial-BoldMT', 'Arial'), ('Helvetica-Bold', 'Arial'), ('Times-Roman', 'Times New Roman'),
             ('Courier', 'Courier New'), ('Calibri', 'Calibri'), ('', 'Arial'),
+            ('ArialMT', 'Arial'), ('ABCDEF+LiberationSerif', 'Liberation Serif'), ('SegoeUI-Semibold', 'Segoe UI'),
+            ('CourierNewPSMT', 'Courier New'), ('Weird\x01Name\x7fX', 'Weird Name X'),
         ]
         for name, want in rows:
             self.assertEqual(convert.clean_font_name(name), want, name)
@@ -106,6 +108,16 @@ class HelperTests(unittest.TestCase):
     def test_is_horizontal(self):
         for dx, dy, want in [(1, 0, True), (0.9999, 0.01, True), (0, 1, False), (-1, 0, False), (0.9, 0.4, False)]:
             self.assertEqual(convert.is_horizontal(dx, dy), want, (dx, dy))
+
+    def test_font_points_stay_in_range(self):
+        for size, fit, want in [(0.5, 1, 1), (1.5, 0.1, 1), (10, 2, 20), (5000, 1, 4000), (12, 1, 12)]:
+            self.assertEqual(convert.font_points(size, fit), want, (size, fit))
+
+    def test_render_scale_respects_the_pixel_budget(self):
+        self.assertEqual(convert.render_scale(400, 300), 2.0)
+        big = convert.render_scale(6000, 6000)
+        self.assertLess(big, 2.0)
+        self.assertLessEqual(6000 * big * 6000 * big, convert.MAX_PIXELS * 1.01)
 
     def test_xml_safe(self):
         self.assertEqual(convert.xml_safe('a\x00b'), 'ab')
@@ -239,11 +251,118 @@ class EdgeCaseTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn('could not be read', result.stderr)
 
+    def test_an_image_pretending_to_be_a_pdf_is_refused(self):
+        folder = tempfile.mkdtemp()
+        fake = os.path.join(folder, 'fake.pdf')
+        with open(fake, 'wb') as f:
+            f.write(solid_png((10, 20, 30)))
+        result = run_cli('pptx', fake, os.path.join(folder, 'out.pptx'))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('could not be read', result.stderr)
+
     def test_forty_pages_convert(self):
         def lines(page):
             for i in range(30):
                 page.insert_text((40, 40 + i * 20), f'Line {i} of this page', fontsize=11)
         self.assertEqual(len(convert_pdf([(595, 842, lines)] * 40).slides), 40)
+
+
+class ReviewFixTests(unittest.TestCase):
+    def test_invisible_ocr_text_is_not_added(self):
+        def draw(page):
+            page.insert_image(pymupdf.Rect(0, 0, 400, 300), stream=solid_png((200, 200, 200)))
+            page.insert_text((40, 100), 'OCR hidden words', fontsize=20, render_mode=3)
+        slide = convert_pdf([(400, 300, draw)]).slides[0]
+        self.assertEqual(text_shapes(slide), [])
+        self.assertEqual(len(pictures(slide)), 1)
+
+    def test_a_tiny_font_does_not_fail_the_deck(self):
+        slide = convert_pdf([(400, 300, lambda page: (page.insert_text((30, 45), 'tiny', fontsize=0.5), page.insert_text((30, 90), 'normal', fontsize=12)))]).slides[0]
+        self.assertTrue(text_shapes(slide))
+
+    def test_odd_page_sizes_get_a_slide_size_in_range(self):
+        small = convert_pdf([(50, 50, lambda page: page.insert_text((5, 20), 'hi', fontsize=8))])
+        self.assertGreaterEqual(small.slide_width, 72 * PT)
+        banner = convert_pdf([(5000, 300, lambda page: page.insert_text((50, 150), 'banner', fontsize=60))])
+        self.assertLessEqual(banner.slide_width, 4032 * PT)
+        self.assertTrue(text_shapes(banner.slides[0]))
+
+    def test_one_bad_page_does_not_fail_the_deck(self):
+        pages = [(400, 300, lambda page: page.insert_text((30, 45), 'Red words', fontsize=20, color=(1, 0, 0)))] * 2
+        with mock.patch('convert.horizontal_lines', side_effect=RuntimeError('extract failed')):
+            prs = convert_pdf(pages)
+        self.assertEqual(len(prs.slides), 2)
+        for slide in prs.slides:
+            self.assertEqual((len(pictures(slide)), text_shapes(slide)), (1, []))
+            self.assertGreater(count_pixels(pixmap_of(pictures(slide)[0]), lambda r, g, b: r > 200 and g < 60 and b < 60), 0)
+        with mock.patch('convert.horizontal_lines', side_effect=RuntimeError('x')), \
+             mock.patch('convert.render_page', side_effect=RuntimeError('y')):
+            blank = convert_pdf(pages)
+        self.assertEqual(len(blank.slides), 2)
+        self.assertEqual([len(pictures(sl)) for sl in blank.slides], [0, 0])
+
+    def test_text_box_failure_falls_back_to_the_page_picture(self):
+        draw = lambda page: page.insert_text((30, 45), 'Red words', fontsize=20, color=(1, 0, 0))
+        with mock.patch('convert.clean_font_name', side_effect=RuntimeError('font')):
+            slide = convert_pdf([(400, 300, draw)]).slides[0]
+        self.assertEqual((len(pictures(slide)), text_shapes(slide)), (1, []))
+        self.assertGreater(count_pixels(pixmap_of(pictures(slide)[0]), lambda r, g, b: r > 200 and g < 60 and b < 60), 0)
+
+    def test_filled_form_fields_are_not_duplicated(self):
+        def draw(page):
+            page.insert_text((30, 40), 'Name:', fontsize=14)
+            widget = pymupdf.Widget()
+            widget.rect = pymupdf.Rect(100, 20, 300, 50)
+            widget.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+            widget.field_name = 'name'
+            widget.field_value = 'Filled value'
+            widget.text_color = (1, 0, 0)
+            widget.text_fontsize = 14
+            page.add_widget(widget)
+        slide = convert_pdf([(400, 300, draw)]).slides[0]
+        self.assertEqual([sh.text_frame.text for sh in text_shapes(slide)], ['Name:'])
+        self.assertGreater(count_pixels(pixmap_of(pictures(slide)[0]), lambda r, g, b: r > 200 and g < 80 and b < 80), 0)
+
+    def test_hidden_layers_stay_hidden(self):
+        def draw(page):
+            hidden = page.parent.add_ocg('Hidden', on=False)
+            page.draw_rect(pymupdf.Rect(100, 100, 300, 200), color=None, fill=(1, 0, 0), oc=hidden)
+            page.insert_text((30, 45), 'Visible text', fontsize=20)
+        slide = convert_pdf([(400, 300, draw)]).slides[0]
+        r, g, b = pixmap_of(pictures(slide)[0]).pixel(400, 300)[:3]
+        self.assertGreater(min(r, g, b), 240, (r, g, b))     # still white, the red box is in a hidden layer
+
+    def test_a_watermark_keeps_all_its_letters(self):
+        def draw(page):
+            page.insert_text((20, 20), 'Header text', fontsize=12)
+            for y in (150, 190, 230):
+                page.insert_text((60, y), 'Body line under the mark', fontsize=14)
+            origin = pymupdf.Point(60, 260)
+            page.insert_text(origin, 'CONFIDENTIAL', fontsize=60, color=(1, 0.78, 0.78), morph=(origin, pymupdf.Matrix(-30)))
+        folder = tempfile.mkdtemp()
+        src = make_pdf(os.path.join(folder, 'w.pdf'), [(400, 300, draw)])
+        out = os.path.join(folder, 'w.pptx')
+        convert.to_pptx(src, out)
+        slide = Presentation(out).slides[0]
+        pink = lambda r, g, b: r > 240 and 170 < g < 235 and 170 < b < 235
+        original = count_pixels(pymupdf.open(src)[0].get_pixmap(matrix=pymupdf.Matrix(2, 2)), pink)
+        kept = count_pixels(pixmap_of(pictures(slide)[0]), pink)
+        self.assertGreater(original, 1000)
+        self.assertGreaterEqual(kept, original * 0.95, (kept, original))
+        self.assertIn('Header text', [sh.text_frame.text for sh in text_shapes(slide)])
+
+    def test_a_huge_page_stays_within_the_pixel_budget(self):
+        slide = convert_pdf([(4000, 4000, lambda page: page.insert_text((100, 200), 'poster', fontsize=100))]).slides[0]
+        pix = pixmap_of(pictures(slide)[0])
+        self.assertLessEqual(pix.width * pix.height, convert.MAX_PIXELS * 1.02)
+
+    def test_very_long_files_are_refused_with_advice(self):
+        folder = tempfile.mkdtemp()
+        src = make_pdf(os.path.join(folder, 'long.pdf'), [(200, 200, None)] * 151)
+        result = run_cli('pptx', src, os.path.join(folder, 'out.pptx'))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('150 pages', result.stderr)
+        self.assertIn('split', result.stderr.lower())
 
 
 if __name__ == '__main__':

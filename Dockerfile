@@ -22,7 +22,7 @@ WORKDIR /app
 COPY package.json .
 RUN npm install --production
 
-COPY server.js .
+COPY server.js friendly-error.js .
 COPY convert.py .
 
 EXPOSE 3000

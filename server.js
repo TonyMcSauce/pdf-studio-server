@@ -2,6 +2,7 @@
 const express     = require('express');
 const multer      = require('multer');
 const { execFile } = require('child_process');
+const { friendlyError } = require('./friendly-error');
 const fs          = require('fs');
 const path        = require('path');
 const os          = require('os');
@@ -142,16 +143,15 @@ function convertWithKeepAlive(req, res, type, ext) {
   const scriptPath = path.join(__dirname, 'convert.py');
   console.log(`[exec] python3 ${scriptPath} ${type} ${inFile} ${outFile}`);
 
-  execFile('python3', [scriptPath, type, inFile, outFile], { timeout: 180000 }, (err, stdout, stderr) => {
+  execFile('python3', [scriptPath, type, inFile, outFile], { timeout: 180000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
     clearInterval(heartbeat);
     if (stdout) console.log(`[stdout] ${stdout}`);
     if (stderr) console.log(`[stderr] ${stderr}`);
 
     if (err || !fs.existsSync(outFile)) {
-      const errMsg = stderr?.trim() || err?.message || 'Conversion failed';
-      console.error(`[error] ${errMsg}`);
+      console.error(`[error] ${stderr?.trim() || err?.message || 'Conversion failed'}`);   // full detail stays in the log
       cleanup(tmpDir);
-      res.end(JSON.stringify({ ok: false, error: errMsg }));
+      res.end(JSON.stringify({ ok: false, error: friendlyError(stderr, err) }));
       return;
     }
 
