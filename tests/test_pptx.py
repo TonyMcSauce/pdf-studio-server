@@ -1,9 +1,11 @@
 """Tests for PDF to PowerPoint (convert.py pptx mode)."""
 import io
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -58,6 +60,27 @@ def count_pixels(pix, test):
         if test(data[i], data[i + 1], data[i + 2]):
             total += 1
     return total
+
+
+def count_in(pix, x0, y0, x1, y1, test):
+    """How many pixels inside the box (in pixels) satisfy test(r, g, b)."""
+    total = 0
+    for y in range(max(0, y0), min(pix.height, y1)):
+        for x in range(max(0, x0), min(pix.width, x1)):
+            r, g, b = pix.pixel(x, y)[:3]
+            if test(r, g, b):
+                total += 1
+    return total
+
+
+def is_dark(r, g, b):
+    return r < 90 and g < 90 and b < 90
+
+
+def run_cli(mode, src, out):
+    """Run convert.py the way the server does."""
+    script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'convert.py')
+    return subprocess.run([sys.executable, script, mode, src, out], capture_output=True, text=True)
 
 
 def solid_png(rgb, size=50):
@@ -141,6 +164,86 @@ class ConvertTests(unittest.TestCase):
     def test_odd_characters_do_not_crash(self):
         slide = convert_pdf([(400, 300, lambda page: page.insert_text((30, 45), 'a\x0bb ok', fontsize=20))]).slides[0]
         self.assertTrue(text_shapes(slide))
+
+
+class EdgeCaseTests(unittest.TestCase):
+    def test_scanned_page_is_one_picture(self):
+        slide = convert_pdf([(400, 300, lambda page: page.insert_image(pymupdf.Rect(0, 0, 400, 300), stream=solid_png((0, 200, 0))))]).slides[0]
+        self.assertEqual(len(pictures(slide)), 1)
+        self.assertEqual(text_shapes(slide), [])
+        self.assertGreater(count_pixels(pixmap_of(pictures(slide)[0]), lambda r, g, b: g > 150 and r < 60), 0)
+
+    def test_vertical_text_stays_in_the_picture(self):
+        def draw(page):
+            page.insert_text((30, 60), 'across', fontsize=20)
+            page.insert_text((300, 250), 'upward', fontsize=20, rotate=90)
+        slide = convert_pdf([(400, 300, draw)]).slides[0]
+        self.assertEqual([sh.text_frame.text for sh in text_shapes(slide)], ['across'])
+        pix = pixmap_of(pictures(slide)[0])
+        self.assertEqual(count_in(pix, 2 * 25, 2 * 40, 2 * 100, 2 * 70, is_dark), 0)          # 'across' is gone
+        self.assertGreater(count_in(pix, 2 * 280, 2 * 160, 2 * 305, 2 * 255, is_dark), 0)      # 'upward' is still drawn
+
+    def test_rotated_page_with_readable_text_gets_text_boxes(self):
+        def draw(page):
+            page.insert_text((60, 350), 'vert90', fontsize=20, rotate=90)
+            page.set_rotation(90)
+        prs = convert_pdf([(300, 400, draw)])
+        self.assertEqual((prs.slide_width, prs.slide_height), (400 * PT, 300 * PT))
+        box = [sh for sh in text_shapes(prs.slides[0]) if sh.text_frame.text == 'vert90'][0]
+        self.assertLessEqual(abs(box.left - 50 * PT), 2 * PT)
+        self.assertLessEqual(abs(box.top - 38 * PT), 2 * PT)
+
+    def test_mixed_page_sizes_fit_the_first_page(self):
+        prs = convert_pdf([(400, 300, None), (200, 150, lambda page: page.insert_text((20, 40), 'small', fontsize=12))])
+        self.assertEqual((prs.slide_width, prs.slide_height), (400 * PT, 300 * PT))
+        box = text_shapes(prs.slides[1])[0]
+        self.assertEqual(box.text_frame.paragraphs[0].runs[0].font.size, Pt(24))
+        self.assertTrue(box.left >= 0 and box.left + box.width <= prs.slide_width)
+
+    def test_big_noisy_page_uses_jpeg(self):
+        noise = pymupdf.Pixmap(pymupdf.csRGB, 1200, 900, os.urandom(1200 * 900 * 3), False).tobytes('png')
+        noisy = convert_pdf([(400, 300, lambda page: page.insert_image(pymupdf.Rect(0, 0, 400, 300), stream=noise))]).slides[0]
+        self.assertEqual(pictures(noisy)[0].image.blob[:2], b'\xff\xd8')
+        plain = convert_pdf([(400, 300, lambda page: page.insert_text((30, 45), 'plain', fontsize=20))]).slides[0]
+        self.assertEqual(pictures(plain)[0].image.blob[:8], b'\x89PNG\r\n\x1a\n')
+
+    def test_falls_back_to_a_full_page_picture(self):
+        with mock.patch('convert.render_page_without_text', side_effect=RuntimeError('boom')):
+            slide = convert_pdf([(400, 300, lambda page: page.insert_text((30, 45), 'Red words', fontsize=20, color=(1, 0, 0)))]).slides[0]
+        self.assertEqual(len(pictures(slide)), 1)
+        self.assertEqual(text_shapes(slide), [])
+        self.assertGreater(count_pixels(pixmap_of(pictures(slide)[0]), lambda r, g, b: r > 200 and g < 60 and b < 60), 0)
+
+    def test_blank_page_gives_a_blank_slide(self):
+        slide = convert_pdf([(400, 300, None)]).slides[0]
+        self.assertEqual(len(pictures(slide)), 1)
+        self.assertEqual(text_shapes(slide), [])
+
+    def test_locked_pdf_gives_a_clear_error(self):
+        import pikepdf
+        folder = tempfile.mkdtemp()
+        plain = make_pdf(os.path.join(folder, 'plain.pdf'), [(400, 300, None)])
+        locked = os.path.join(folder, 'locked.pdf')
+        with pikepdf.open(plain) as pdf:
+            pdf.save(locked, encryption=pikepdf.Encryption(user='secret', owner='secret', R=6))
+        result = run_cli('pptx', locked, os.path.join(folder, 'out.pptx'))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('This PDF is locked', result.stderr)
+
+    def test_corrupt_file_gives_a_clear_error(self):
+        folder = tempfile.mkdtemp()
+        bad = os.path.join(folder, 'bad.pdf')
+        with open(bad, 'wb') as f:
+            f.write(b'not a pdf')
+        result = run_cli('pptx', bad, os.path.join(folder, 'out.pptx'))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('could not be read', result.stderr)
+
+    def test_forty_pages_convert(self):
+        def lines(page):
+            for i in range(30):
+                page.insert_text((40, 40 + i * 20), f'Line {i} of this page', fontsize=11)
+        self.assertEqual(len(convert_pdf([(595, 842, lines)] * 40).slides), 40)
 
 
 if __name__ == '__main__':

@@ -135,9 +135,14 @@ def xml_safe(text):
     """Drop characters XML 1.0 cannot hold, which python-pptx refuses."""
     return _XML_BAD.sub('', text)
 
+MAX_PNG_BYTES = 800000
+
 def encode_background(pix):
-    """Bytes and file type for a page picture."""
-    return pix.tobytes('png'), 'png'
+    """Bytes and file type for a page picture: PNG, or JPEG when the PNG would be large (photos, scans)."""
+    png = pix.tobytes('png')
+    if len(png) <= MAX_PNG_BYTES:
+        return png, 'png'
+    return pix.tobytes('jpeg', jpg_quality=82), 'jpg'
 
 def horizontal_lines(page):
     """Text lines that read left to right as displayed, with the position in both page and displayed coordinates."""
@@ -190,22 +195,43 @@ def to_pptx(input_pdf, output_pptx):
     from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE
     from pptx.util import Emu, Pt
 
-    doc = pymupdf.open(input_pdf)
+    try:
+        doc = pymupdf.open(input_pdf)
+    except Exception:
+        raise Exception("This file could not be read as a PDF.")
+    if doc.needs_pass:
+        raise Exception("This PDF is locked. Unlock it first, then convert it.")
+    if doc.page_count == 0:
+        raise Exception("This file could not be read as a PDF.")
+
+    # A deck has one slide size: the first page's. Pages of other sizes are scaled to fit and centered.
     first = doc[0].rect
+    slide_w, slide_h = first.width, first.height
     prs = Presentation()
-    prs.slide_width = Emu(round(first.width * EMU_PER_PT))
-    prs.slide_height = Emu(round(first.height * EMU_PER_PT))
+    prs.slide_width = Emu(round(slide_w * EMU_PER_PT))
+    prs.slide_height = Emu(round(slide_h * EMU_PER_PT))
     blank = prs.slide_layouts[6]
 
     for page in doc:
+        fit = min(slide_w / page.rect.width, slide_h / page.rect.height)
+        ox, oy = (slide_w - page.rect.width * fit) / 2, (slide_h - page.rect.height * fit) / 2
         slide = prs.slides.add_slide(blank)
         lines = horizontal_lines(page)
-        data, _ = render_page_without_text(page, lines) if lines else render_page(page)
-        slide.shapes.add_picture(BytesIO(data), 0, 0, prs.slide_width, prs.slide_height)
+        try:
+            data, _ = render_page_without_text(page, lines) if lines else render_page(page)
+        except Exception as err:                       # could not strip the text: keep the page exactly as it looks
+            print(f"[pptx] page {page.number + 1}: using a full page picture ({err})", file=sys.stderr)
+            data, _ = render_page(page)
+            lines = []
+        slide.shapes.add_picture(BytesIO(data), Emu(round(ox * EMU_PER_PT)), Emu(round(oy * EMU_PER_PT)),
+                                 Emu(round(page.rect.width * fit * EMU_PER_PT)), Emu(round(page.rect.height * fit * EMU_PER_PT)))
         for line in lines:
             r = line['rect']
-            box = slide.shapes.add_textbox(Emu(round(r.x0 * EMU_PER_PT)), Emu(round(r.y0 * EMU_PER_PT)),
-                                           Emu(round(r.width * EMU_PER_PT)), Emu(round(r.height * EMU_PER_PT)))
+            x0, y0, x1, y1 = ox + r.x0 * fit, oy + r.y0 * fit, ox + r.x1 * fit, oy + r.y1 * fit
+            if x1 < 0 or y1 < 0 or x0 > slide_w or y0 > slide_h:
+                continue                               # entirely off the slide
+            box = slide.shapes.add_textbox(Emu(round(x0 * EMU_PER_PT)), Emu(round(y0 * EMU_PER_PT)),
+                                           Emu(round((x1 - x0) * EMU_PER_PT)), Emu(round((y1 - y0) * EMU_PER_PT)))
             frame = box.text_frame
             frame.word_wrap = False
             frame.auto_size = MSO_AUTO_SIZE.NONE
@@ -216,7 +242,7 @@ def to_pptx(input_pdf, output_pptx):
                 run = paragraph.add_run()
                 run.text = span['text']
                 run.font.name = clean_font_name(span['font'])
-                run.font.size = Pt(span['size'])
+                run.font.size = Pt(span['size'] * fit)
                 run.font.bold = bool(span['flags'] & 16)
                 run.font.italic = bool(span['flags'] & 2)
                 run.font.color.rgb = RGBColor(*rgb_from_int(span['color']))
