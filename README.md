@@ -16,6 +16,8 @@ The small companion service behind the server tools in [PDF Studio](https://gith
 | POST | `/edit-text/extract` | List the editable text in a PDF |
 | POST | `/edit-text/apply` | Replace text, removing the old text for real |
 | POST | `/redact/apply` | Remove content permanently, not just paint over it |
+| POST | `/edit-pdf/lines` | List every text line with its font, size, colour and whether it can be edited (used by the Edit PDF workspace) |
+| POST | `/edit-pdf/apply` | Apply text edits, then redactions, in one request, and report what happened |
 
 Send the PDF as multipart form data in a field called `file`. Protect uses `userPassword` and `ownerPassword`, Unlock uses `password`. Responses are JSON with the result as base64 in `data`, and spaces are sent while it works so Render's proxy does not time out.
 
@@ -26,6 +28,16 @@ Each page becomes one slide. Lines of text become real, editable text boxes in t
 A deck has one slide size: the first page's. Pages of other sizes are scaled to fit and centered.
 
 A few things deliberately stay in the picture instead of becoming text boxes: text that is slanted or vertical (watermarks, rotated labels), form field values, and any line it overlaps. A scanned PDF's hidden text layer is ignored. If a page cannot be converted with editable text, it becomes a plain picture, and files over 150 pages are asked to be split first.
+
+## How Edit PDF works
+
+The workspace asks `/edit-pdf/lines` for the editable lines, then sends the file with its edits (`edits`, a JSON list of `{id, page, newText, size, color, bold, italic}`) and redactions (`redactions`, a JSON list of `{id, page, bbox, color}`) to `/edit-pdf/apply`. The server finds each line again by its id, so it never trusts coordinates from the caller.
+
+- **Fonts.** Each edited line gets one font. The page's own font is used only when it is embedded in full and has every letter; fonts exported as subsets (most Word and Google files) cannot be extended, so the line uses a metric-compatible open font instead: Arial and Helvetica to Liberation Sans, Times New Roman to Liberation Serif, Courier New to Liberation Mono, Calibri to Carlito, Cambria to Caladea. Failing that, the built-in Helvetica, Times or Courier. Bold and italic always use the substitute font's variant.
+- **Fit.** New text may run into free space to its right, up to 18 points from the page edge or the next text or picture. Otherwise it shrinks to fit, never below 80% of the original size. If it still does not fit, that edit is skipped and the old text stays.
+- **Removal.** The old text is removed from the page, not covered. Redactions remove text, blank the pixels of pictures under the box, and remove touching line art. Pages are never flattened.
+- **Not editable.** Lines on pages with a rotation, vertical lines and right to left lines come back with `editable: false` and a `reason`.
+- **Report.** `/edit-pdf/apply` replies with `report`, one entry per edit: `status` (`applied` or `skipped`), `fontSource` (`page`, `substitute` or `builtin`), `fontName`, `missing` letters, `scale`, `reason` and a short `note`.
 
 ## Deploy on Render
 
