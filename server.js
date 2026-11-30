@@ -299,6 +299,128 @@ app.post('/decrypt', checkApiKey, rateLimit, upload.single('file'), (req, res) =
   tryDecrypt(0);
 });
 
+// ── Extract text spans (Edit Text — step 1: find what's clickable) ─────────
+app.post('/edit-text/extract', checkApiKey, rateLimit, upload.single('file'), (req, res) => {
+  if (!req.file) return res.status(400).json({ ok: false, error: 'No file uploaded.' });
+  if (req.file.mimetype !== 'application/pdf') return res.status(400).json({ ok: false, error: 'PDF files only.' });
+
+  const tmpDir  = fs.mkdtempSync(path.join(os.tmpdir(), 'pdfextract-'));
+  const inFile  = path.join(tmpDir, 'input.pdf');
+  const outFile = path.join(tmpDir, 'spans.json');
+  fs.writeFileSync(inFile, req.file.buffer);
+
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Transfer-Encoding', 'chunked');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.flushHeaders();
+  const heartbeat = setInterval(() => { try { res.write(' '); } catch (_) { clearInterval(heartbeat); } }, 5000);
+
+  const scriptPath = path.join(__dirname, 'convert.py');
+  execFile('python3', [scriptPath, 'extract-text', inFile, outFile], { timeout: 60000 }, (err, stdout, stderr) => {
+    clearInterval(heartbeat);
+    if (err || !fs.existsSync(outFile)) {
+      cleanup(tmpDir);
+      res.end(JSON.stringify({ ok: false, error: stderr?.trim() || err?.message || 'Text extraction failed' }));
+      return;
+    }
+    try {
+      const spansJson = fs.readFileSync(outFile, 'utf-8');
+      cleanup(tmpDir);
+      // spansJson is already a JSON object ({"pages":[...]}) — splice it
+      // straight into the response rather than double-encoding it as a string.
+      res.end(`{"ok":true,"result":${spansJson}}`);
+    } catch (e) {
+      cleanup(tmpDir);
+      res.end(JSON.stringify({ ok: false, error: e.message }));
+    }
+  });
+});
+
+// ── Apply text edits (Edit Text — step 2: genuinely remove old text, draw new) ──
+app.post('/edit-text/apply', checkApiKey, rateLimit, upload.single('file'), (req, res) => {
+  if (!req.file) return res.status(400).json({ ok: false, error: 'No file uploaded.' });
+  if (req.file.mimetype !== 'application/pdf') return res.status(400).json({ ok: false, error: 'PDF files only.' });
+
+  let edits;
+  try { edits = JSON.parse(req.body.edits || '[]'); }
+  catch (_) { return res.status(400).json({ ok: false, error: 'Invalid edits payload.' }); }
+
+  const tmpDir    = fs.mkdtempSync(path.join(os.tmpdir(), 'pdfedit-'));
+  const inFile    = path.join(tmpDir, 'input.pdf');
+  const outFile   = path.join(tmpDir, 'output.pdf');
+  const editsFile = path.join(tmpDir, 'edits.json');
+  fs.writeFileSync(inFile, req.file.buffer);
+  fs.writeFileSync(editsFile, JSON.stringify(edits));
+
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Transfer-Encoding', 'chunked');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.flushHeaders();
+  const heartbeat = setInterval(() => { try { res.write(' '); } catch (_) { clearInterval(heartbeat); } }, 5000);
+
+  const scriptPath = path.join(__dirname, 'convert.py');
+  execFile('python3', [scriptPath, 'apply-text-edits', inFile, outFile, editsFile], { timeout: 120000 }, (err, stdout, stderr) => {
+    clearInterval(heartbeat);
+    if (err || !fs.existsSync(outFile)) {
+      cleanup(tmpDir);
+      res.end(JSON.stringify({ ok: false, error: stderr?.trim() || err?.message || 'Text edit failed' }));
+      return;
+    }
+    try {
+      const fileBytes = fs.readFileSync(outFile);
+      cleanup(tmpDir);
+      res.end(JSON.stringify({ ok: true, data: fileBytes.toString('base64'), filename: 'edited.pdf', mime: 'application/pdf' }));
+    } catch (e) {
+      cleanup(tmpDir);
+      res.end(JSON.stringify({ ok: false, error: e.message }));
+    }
+  });
+});
+
+// ── Redact (TRUE removal, not a painted box — see convert.py's redact_apply) ──
+app.post('/redact/apply', checkApiKey, rateLimit, upload.single('file'), (req, res) => {
+  if (!req.file) return res.status(400).json({ ok: false, error: 'No file uploaded.' });
+  if (req.file.mimetype !== 'application/pdf') return res.status(400).json({ ok: false, error: 'PDF files only.' });
+
+  let redactions;
+  try { redactions = JSON.parse(req.body.redactions || '[]'); }
+  catch (_) { return res.status(400).json({ ok: false, error: 'Invalid redactions payload.' }); }
+
+  const tmpDir  = fs.mkdtempSync(path.join(os.tmpdir(), 'pdfredact-'));
+  const inFile  = path.join(tmpDir, 'input.pdf');
+  const outFile = path.join(tmpDir, 'output.pdf');
+  const redFile = path.join(tmpDir, 'redactions.json');
+  fs.writeFileSync(inFile, req.file.buffer);
+  fs.writeFileSync(redFile, JSON.stringify(redactions));
+
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Transfer-Encoding', 'chunked');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.flushHeaders();
+  const heartbeat = setInterval(() => { try { res.write(' '); } catch (_) { clearInterval(heartbeat); } }, 5000);
+
+  const scriptPath = path.join(__dirname, 'convert.py');
+  execFile('python3', [scriptPath, 'redact', inFile, outFile, redFile], { timeout: 120000 }, (err, stdout, stderr) => {
+    clearInterval(heartbeat);
+    if (err || !fs.existsSync(outFile)) {
+      cleanup(tmpDir);
+      res.end(JSON.stringify({ ok: false, error: stderr?.trim() || err?.message || 'Redaction failed' }));
+      return;
+    }
+    try {
+      const fileBytes = fs.readFileSync(outFile);
+      cleanup(tmpDir);
+      res.end(JSON.stringify({ ok: true, data: fileBytes.toString('base64'), filename: 'redacted.pdf', mime: 'application/pdf' }));
+    } catch (e) {
+      cleanup(tmpDir);
+      res.end(JSON.stringify({ ok: false, error: e.message }));
+    }
+  });
+});
+
 // ── Start ─────────────────────────────────────────────────────────────────
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, '0.0.0.0', () => {

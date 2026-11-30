@@ -1,6 +1,6 @@
 # PDF Studio Server
 
-The small companion service behind the server tools in [PDF Studio](https://github.com/TonyMcSauce/PDF_Studio): PDF to Word, Excel and PowerPoint, plus Protect and Unlock. Files are processed in memory and deleted as soon as the result is sent back.
+The small companion service behind the server tools in [PDF Studio](https://github.com/TonyMcSauce/PDF_Studio): PDF to Word, Excel and PowerPoint, Protect and Unlock, Edit Text and true Redact. Files are processed in memory and deleted as soon as the result is sent back.
 
 ## Endpoints
 
@@ -13,12 +13,15 @@ The small companion service behind the server tools in [PDF Studio](https://gith
 | POST | `/convert/pptx` | PDF to PPTX |
 | POST | `/encrypt` | Add a password (AES-256) |
 | POST | `/decrypt` | Remove a password you know |
+| POST | `/edit-text/extract` | List the editable text in a PDF |
+| POST | `/edit-text/apply` | Replace text, removing the old text for real |
+| POST | `/redact/apply` | Remove content permanently, not just paint over it |
 
-Send the PDF as multipart form data in a field called `file`. Protect uses `userPassword` and `ownerPassword`, Unlock uses `password`. Every response is JSON with the result as base64 in `data`, and spaces are sent while it works so Render's proxy does not time out.
+Send the PDF as multipart form data in a field called `file`. Protect uses `userPassword` and `ownerPassword`, Unlock uses `password`. Responses are JSON with the result as base64 in `data`, and spaces are sent while it works so Render's proxy does not time out.
 
 ## How PDF to PowerPoint works
 
-Each page becomes one slide. Lines of text become real, editable text boxes in the same place, with the same font, size, bold, italic and colour. Everything else (photos, charts, shapes, backgrounds) is one picture behind the text, drawn without the text so nothing appears twice. Scanned pages have no text, so they become a full-page picture. Text that is not horizontal stays in the picture.
+Each page becomes one slide. Lines of text become real, editable text boxes in the same place, with the same font, size, bold, italic and colour. Everything else (photos, charts, shapes, backgrounds) is one picture behind the text, drawn without the text so nothing appears twice. Scanned pages have no text, so they become a full-page picture.
 
 A deck has one slide size: the first page's. Pages of other sizes are scaled to fit and centered.
 
@@ -26,7 +29,7 @@ A few things deliberately stay in the picture instead of becoming text boxes: te
 
 ## Deploy on Render
 
-The service is built from the `Dockerfile`, which installs Node, Python and the Python tools the conversions use (pdf2docx, openpyxl, python-pptx and pikepdf). Create a Web Service on Render from this repository using the Docker runtime. The first deploy takes a few minutes.
+The service is built from the `Dockerfile` on the `v1` branch. It installs Node, Python and the Python tools the conversions use (pdf2docx, openpyxl, python-pptx, pikepdf and PyMuPDF). Create a Web Service on Render from this repository using the Docker runtime. The first deploy takes a few minutes.
 
 Copy the service URL into `CFG.SERVER_URL` in `js/core.js` in the PDF Studio front end.
 

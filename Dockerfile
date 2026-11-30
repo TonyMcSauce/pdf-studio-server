@@ -1,7 +1,7 @@
 FROM node:20-bookworm
 
 # Python tools behind the conversions: pdf2docx and openpyxl (Word, Excel), python-pptx (PowerPoint),
-# pikepdf (Protect and Unlock). PyMuPDF arrives with pdf2docx.
+# pikepdf (Protect and Unlock), PyMuPDF (PowerPoint, Edit Text and Redact).
 RUN apt-get update && \
     apt-get install -y \
       python3 \
@@ -13,18 +13,14 @@ RUN apt-get update && \
       fonts-dejavu \
       fontconfig \
       --no-install-recommends && \
-    pip3 install --break-system-packages pdf2docx pdfplumber openpyxl python-pptx pikepdf && \
+    pip3 install --break-system-packages pdf2docx pdfplumber openpyxl pikepdf pymupdf python-pptx && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-
 COPY package.json .
 RUN npm install --production
-
 COPY server.js friendly-error.js .
 COPY convert.py .
-
 EXPOSE 3000
-
 CMD ["node", "server.js"]
