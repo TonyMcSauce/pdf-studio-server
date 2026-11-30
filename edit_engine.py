@@ -5,13 +5,14 @@ Finds editable text lines, chooses a font for edited text, fits it, and applies
 text edits and then redactions with true content removal. No I/O beyond the
 paths it is given.
 """
+import atexit
 import os
 import re
 import tempfile
 import unicodedata
 from typing import NamedTuple, Optional
 
-FONT_DIRS = ('/usr/share/fonts/truetype/liberation', '/usr/share/fonts/truetype/crosextra')
+FONT_DIRS = ('/usr/share/fonts/truetype/liberation', '/usr/share/fonts/truetype/crosextra', '/usr/share/fonts/truetype/dejavu')
 
 
 class Substitute(NamedTuple):
@@ -19,14 +20,19 @@ class Substitute(NamedTuple):
     display: str
 
 
-# family key -> (file stem, display name, regular/bold/italic/bolditalic suffixes)
+# family key -> (display name, file names for regular, bold, italic, bold italic)
 _FAMILIES = {
-    'liberation-sans':  ('LiberationSans',  'Liberation Sans',  ('Regular', 'Bold', 'Italic', 'BoldItalic')),
-    'liberation-serif': ('LiberationSerif', 'Liberation Serif', ('Regular', 'Bold', 'Italic', 'BoldItalic')),
-    'liberation-mono':  ('LiberationMono',  'Liberation Mono',  ('Regular', 'Bold', 'Italic', 'BoldItalic')),
-    'carlito':          ('Carlito',         'Carlito',          ('Regular', 'Bold', 'Italic', 'BoldItalic')),
-    'caladea':          ('Caladea',         'Caladea',          ('Regular', 'Bold', 'Italic', 'BoldItalic')),
+    'liberation-sans':  ('Liberation Sans',  ('LiberationSans-Regular.ttf', 'LiberationSans-Bold.ttf', 'LiberationSans-Italic.ttf', 'LiberationSans-BoldItalic.ttf')),
+    'liberation-serif': ('Liberation Serif', ('LiberationSerif-Regular.ttf', 'LiberationSerif-Bold.ttf', 'LiberationSerif-Italic.ttf', 'LiberationSerif-BoldItalic.ttf')),
+    'liberation-mono':  ('Liberation Mono',  ('LiberationMono-Regular.ttf', 'LiberationMono-Bold.ttf', 'LiberationMono-Italic.ttf', 'LiberationMono-BoldItalic.ttf')),
+    'carlito':          ('Carlito',          ('Carlito-Regular.ttf', 'Carlito-Bold.ttf', 'Carlito-Italic.ttf', 'Carlito-BoldItalic.ttf')),
+    'caladea':          ('Caladea',          ('Caladea-Regular.ttf', 'Caladea-Bold.ttf', 'Caladea-Italic.ttf', 'Caladea-BoldItalic.ttf')),
+    'dejavu-sans':      ('DejaVu Sans',      ('DejaVuSans.ttf', 'DejaVuSans-Bold.ttf', 'DejaVuSans-Oblique.ttf', 'DejaVuSans-BoldOblique.ttf')),
+    'dejavu-serif':     ('DejaVu Serif',     ('DejaVuSerif.ttf', 'DejaVuSerif-Bold.ttf', 'DejaVuSerif-Italic.ttf', 'DejaVuSerif-BoldItalic.ttf')),
+    'dejavu-mono':      ('DejaVu Sans Mono', ('DejaVuSansMono.ttf', 'DejaVuSansMono-Bold.ttf', 'DejaVuSansMono-Oblique.ttf', 'DejaVuSansMono-BoldOblique.ttf')),
 }
+# the open font to try for a font class, then the wide-coverage one
+_CLASS_FONTS = {'sans': ('liberation-sans', 'dejavu-sans'), 'serif': ('liberation-serif', 'dejavu-serif'), 'mono': ('liberation-mono', 'dejavu-mono')}
 
 # What a page font name contains -> which open font is its metric match
 _MATCHES = (
@@ -40,6 +46,9 @@ _MATCHES = (
     ('couriernew', 'liberation-mono'),
     ('timesnewroman', 'liberation-serif'),
     ('arial', 'liberation-sans'),
+    ('helvetica', 'liberation-sans'),
+    ('times', 'liberation-serif'),
+    ('courier', 'liberation-mono'),
 )
 
 _SUBSET_PREFIX = re.compile(r'^[A-Z]{6}\+')
@@ -50,24 +59,35 @@ def _clean(name):
     return re.sub(r'[\s_\-]', '', _SUBSET_PREFIX.sub('', name or '')).lower()
 
 
-def _find_font_file(stem, style):
+def _find_font_file(filename):
     for folder in FONT_DIRS:
-        path = os.path.join(folder, f'{stem}-{style}.ttf')
+        path = os.path.join(folder, filename)
         if os.path.exists(path):
             return path
     return None
+
+
+def _family_font(key, bold, italic):
+    display, files = _FAMILIES[key]
+    path = _find_font_file(files[(1 if bold else 0) + (2 if italic else 0)])
+    return Substitute(path, display) if path else None
 
 
 def substitute_for(font_name: str, bold: bool, italic: bool) -> Optional[Substitute]:
     """The metric-compatible open font for a page font, or None when there is no match."""
     name = _clean(font_name)
     key = next((fam for needle, fam in _MATCHES if needle in name), None)
-    if key is None:
-        return None
-    stem, display, styles = _FAMILIES[key]
-    style = styles[(1 if bold else 0) + (2 if italic else 0)]
-    path = _find_font_file(stem, style)
-    return Substitute(path, display) if path else None
+    return _family_font(key, bold, italic) if key else None
+
+
+def _family_class(font_name):
+    """'mono', 'serif' or 'sans', judged from the font's name."""
+    name = _clean(font_name)
+    if 'courier' in name or 'mono' in name:
+        return 'mono'
+    if 'times' in name or 'georgia' in name or 'serif' in name or 'roman' in name:
+        return 'serif'
+    return 'sans'
 
 
 def builtin_code(font_name: str, bold: bool, italic: bool) -> str:
@@ -170,6 +190,13 @@ def _lacking(font, letters):
     return [ch for ch in letters if not font.has_glyph(ord(ch))]
 
 
+def _remove_quietly(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 def _page_font_file(doc, page_no, font_name):
     """Write the page's own font to a temp file when it is a usable full font; else None."""
     wanted = _clean(font_name)
@@ -187,6 +214,7 @@ def _page_font_file(doc, page_no, font_name):
         handle = tempfile.NamedTemporaryFile(suffix='.' + ext, delete=False)
         handle.write(buf)
         handle.close()
+        atexit.register(_remove_quietly, handle.name)         # the server keeps running for days, so no file may outlive its request
         return handle.name
     return None
 
@@ -208,20 +236,43 @@ def choose_font(doc, page_no: int, line: dict, new_text: str, bold: bool, italic
                 return FontChoice('page', line.get('font', ''), path, None, [], 'Used the font from this page')
             missing = lacking
 
-    sub = substitute_for(line.get('font', ''), bool(bold), bool(italic))
-    if sub:
-        lacking = _lacking(pymupdf.Font(fontfile=sub.path), letters)
+    # Open fonts, best match first: the named metric match, then the open font for the font's class,
+    # then DejaVu, which covers the most letters. The first one that has every letter wins.
+    candidates = []
+    named = substitute_for(line.get('font', ''), bool(bold), bool(italic))
+    if named:
+        candidates.append(named)
+    for key in _CLASS_FONTS[_family_class(line.get('font', ''))]:
+        cand = _family_font(key, bool(bold), bool(italic))
+        if cand and all(cand.path != c.path for c in candidates):
+            candidates.append(cand)
+    best = None
+    for cand in candidates:
+        lacking = _lacking(pymupdf.Font(fontfile=cand.path), letters)
         if not lacking:
-            if style_changed:
-                note = f'Used {sub.display}{styled}, because the page font has no such variant'
-            elif missing:
-                note = f'Used {sub.display} because the page font does not include {len(missing)} of the letters'
-            else:
-                note = f'Used {sub.display}, a close match for {_SUBSET_PREFIX.sub("", line.get("font", "")) or "the page font"}'
-            return FontChoice('substitute', sub.display, sub.path, None, missing, note)
+            best = (cand, lacking)
+            break
+        if best is None or len(lacking) < len(best[1]):
+            best = (cand, lacking)
+    if best:
+        cand, lacking = best
+        gone = sorted(set(missing) | set(lacking))
+        shown = _SUBSET_PREFIX.sub('', line.get('font', '')) or 'the page font'
+        if style_changed:
+            note = f'Used {cand.display}{styled}, because the page font has no such variant'
+        elif missing:
+            note = f'Used {cand.display} because the page font does not include {len(missing)} of the letters'
+        elif _clean(cand.display) in _clean(shown):
+            note = f'Used {cand.display}'
+        else:
+            note = f'Used {cand.display}, a close match for {shown}'
+        if lacking:
+            note += f'; {len(lacking)} letter{"s" if len(lacking) != 1 else ""} could not be drawn in any available font'
+        return FontChoice('substitute', cand.display, cand.path, None, gone, note)
 
+    # No font files on this machine at all: the built-in fonts, which only draw Latin-1 letters
     code = builtin_code(line.get('font', ''), bool(bold), bool(italic))
-    lacking = _lacking(pymupdf.Font(code), letters)
+    lacking = [ch for ch in letters if ord(ch) > 255 or not pymupdf.Font(code).has_glyph(ord(ch))]
     gone = sorted(set(missing) | set(lacking))
     names = {'helv': 'Helvetica', 'hebo': 'Helvetica', 'heit': 'Helvetica', 'hebi': 'Helvetica',
              'tiro': 'Times', 'tibo': 'Times', 'tiit': 'Times', 'tibi': 'Times',
@@ -337,9 +388,9 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
         for _eid, line, _text, _choice, _style in items:
             x0, _y0, x1, _y1 = line['bbox']
             oy, size = line['origin'][1], line['size']
-            # A thin band through the middle of the letters. Every old letter's box crosses it, but the lines above and
-            # below, whose boxes overlap this one when text is set tightly, do not.
-            page.add_redact_annot(pymupdf.Rect(x0, oy - 0.4 * size, x1, oy - 0.1 * size), fill=False)     # no fill: the page keeps its own background
+            # A thin band through the lower middle of the letters. Every old letter's box crosses it, but the lines above and
+            # below, whose boxes overlap this one when text is set tightly (10 pt apart at 12 pt), do not.
+            page.add_redact_annot(pymupdf.Rect(x0, oy - 0.26 * size, x1, oy - 0.14 * size), fill=False)     # no fill: the page keeps its own background
         page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE)
         for k, (_eid, line, text, choice, style) in enumerate(items):
             if text is None:
@@ -359,7 +410,9 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
     for pno, items in by_page.items():
         page = doc[pno]
         for r in items:
-            page.add_redact_annot(pymupdf.Rect(*r['bbox']), fill=_hex_rgb01(r.get('color', '#000000')))
+            box = pymupdf.Rect(*r['bbox']) * page.derotation_matrix                     # the box is where it shows on screen; the page content is unrotated
+            box.normalize()
+            page.add_redact_annot(box, fill=_hex_rgb01(r.get('color', '#000000')))
         page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS, graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED)
 
     doc.save(output_pdf, garbage=3, deflate=True)

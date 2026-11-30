@@ -210,10 +210,12 @@ class ChooseFontTests(unittest.TestCase):
         self.assertEqual(choice.source, 'substitute')
         self.assertIn('Liberation Sans', choice.name)
 
-    def test_unembedded_helvetica_uses_builtin_code(self):
+    def test_unembedded_helvetica_uses_liberation_sans(self):
         doc, line = self.setup_line(lambda p, i: p.insert_text((72, 100), 'Hello', fontsize=12, fontname='helv'))
         choice = edit_engine.choose_font(doc, 0, line, 'Hello', False, False)
-        self.assertEqual((choice.source, choice.builtin, choice.fontfile), ('builtin', 'helv', None))
+        self.assertEqual(choice.source, 'substitute')
+        self.assertIn('Liberation Sans', choice.name)
+        self.assertTrue(choice.fontfile.endswith('LiberationSans-Regular.ttf'))
 
     def test_bold_request_on_page_font_uses_substitute_bold_variant(self):
         doc, line = self.setup_line(self.embed(CARLITO))
@@ -222,11 +224,17 @@ class ChooseFontTests(unittest.TestCase):
         self.assertTrue(choice.fontfile.endswith('Carlito-Bold.ttf'))
         self.assertIn('bold', choice.note.lower())
 
-    def test_letter_no_font_has_returns_builtin_and_lists_it(self):
+    def test_letter_no_font_has_is_listed_and_the_rest_still_use_a_real_font(self):
         doc, line = self.setup_line(lambda p, i: p.insert_text((72, 100), 'Hello', fontsize=12, fontname='helv'))
         choice = edit_engine.choose_font(doc, 0, line, 'Hello \u6f22', False, False)
-        self.assertEqual(choice.source, 'builtin')
+        self.assertEqual(choice.source, 'substitute')
         self.assertEqual(choice.missing, ['\u6f22'])
+
+    def test_unlisted_family_falls_back_to_an_open_font_that_has_the_letters(self):
+        doc, line = self.setup_line(lambda p, i: p.insert_text((72, 100), 'Hello', fontsize=12, fontname='helv'), font='Verdana')
+        choice = edit_engine.choose_font(doc, 0, line, 'Gr\u00f6\u00dfe \u0416 \u03ac', False, False)
+        self.assertEqual(choice.source, 'substitute')
+        self.assertEqual(choice.missing, [])
 
 
 HELV = edit_engine.FontChoice('builtin', 'Helvetica', None, 'helv', [], '')
@@ -329,7 +337,7 @@ class ApplyJobTests(unittest.TestCase):
         text = doc[0].get_text()
         self.assertNotIn('Original headline', text)
         self.assertIn('Replaced', text)
-        self.assertEqual((report[0]['status'], report[0]['fontSource'], report[0]['scale']), ('applied', 'builtin', 1.0))
+        self.assertEqual((report[0]['status'], report[0]['fontSource'], report[0]['scale']), ('applied', 'substitute', 1.0))
 
     def test_new_text_baseline_is_within_one_point_of_original(self):
         path = self.build(self.three_lines)
@@ -448,6 +456,79 @@ class ApplyJobTests(unittest.TestCase):
         edit['page'] = 7
         doc, report = self.run_job(path, [edit])
         self.assertEqual((report[0]['status'], report[0]['reason']), ('skipped', 'unsupported'))
+
+
+class FixPassTests(unittest.TestCase):
+    def run_job(self, path, edits=(), redactions=()):
+        out = os.path.join(tempfile.mkdtemp(), 'out.pdf')
+        report = edit_engine.apply_edit_job(path, out, list(edits), list(redactions))
+        doc = pymupdf.open(out)
+        self.addCleanup(doc.close)
+        return doc, report
+
+    def edit(self, path, text, index=0):
+        line = edit_engine.extract_lines(path)['pages'][0]['lines'][index]
+        return {'id': line['id'], 'page': 0, 'newText': text}
+
+    def test_helvetica_line_edited_with_symbols_renders_every_letter(self):
+        path = make_pdf(lambda p, i: p.insert_text((72, 100), 'Price list', fontsize=12, fontname='helv'))
+        wanted = 'Price 5 \u20ac \u2013 \u201cok\u201d'
+        doc, report = self.run_job(path, [self.edit(path, wanted)])
+        self.assertEqual(doc[0].get_text().strip(), wanted)
+        self.assertEqual((report[0]['fontSource'], report[0]['missing']), ('substitute', []))
+
+    def test_only_letters_no_font_can_draw_are_reported_missing(self):
+        path = make_pdf(lambda p, i: p.insert_text((72, 100), 'Hello', fontsize=12, fontname='dj', fontfile=DEJAVU), subset=True)
+        wanted = 'Gr\u00f6\u00dfe 5\u20ac \u0416 \u03ac \u4e2d'
+        doc, report = self.run_job(path, [self.edit(path, wanted)])
+        text = doc[0].get_text()
+        for ch in 'Gr\u00f6\u00dfe5\u20ac\u0416\u03ac':
+            self.assertIn(ch, text)
+        self.assertEqual(report[0]['missing'], ['\u4e2d'])
+
+    def test_tightly_spaced_next_line_survives_at_several_sizes(self):
+        for size, pitch in ((12, 10), (24, 20), (9, 8)):
+            with self.subTest(size=size):
+                def draw(p, i, size=size, pitch=pitch):
+                    p.insert_text((72, 100), 'First line here', fontsize=size, fontname='helv')
+                    p.insert_text((72, 100 + pitch), 'Second line stays', fontsize=size, fontname='helv')
+                    p.insert_text((72, 100 - pitch), 'Line above stays', fontsize=size, fontname='helv')
+                path = make_pdf(draw)
+                lines = edit_engine.extract_lines(path)['pages'][0]['lines']
+                target = next(l for l in lines if l['text'] == 'First line here')
+                doc, _ = self.run_job(path, [{'id': target['id'], 'page': 0, 'newText': 'Changed'}])
+                text = doc[0].get_text()
+                self.assertIn('Second line stays', text)
+                self.assertIn('Line above stays', text)
+                self.assertNotIn('First line here', text)
+
+    def test_redaction_box_is_in_displayed_coordinates_on_a_rotated_page(self):
+        def draw(p, i):
+            p.insert_text((72, 100), 'Rotated secret', fontsize=12, fontname='helv')
+            p.insert_text((72, 300), 'Other text stays', fontsize=12, fontname='helv')
+            p.set_rotation(90)
+        path = make_pdf(draw)
+        doc = pymupdf.open(path)
+        shown = pymupdf.Rect(72, 88, 160, 104) * doc[0].rotation_matrix        # where the secret appears on screen
+        shown.normalize()
+        doc.close()
+        out, _ = self.run_job(path, redactions=[{'id': 'r1', 'page': 0, 'bbox': list(shown), 'color': '#000000'}])
+        text = out[0].get_text()
+        self.assertNotIn('Rotated secret', text)
+        self.assertIn('Other text stays', text)
+
+    def test_temporary_font_files_are_removed_when_the_process_ends(self):
+        import subprocess
+        folder = tempfile.mkdtemp()
+        code = (
+            "import sys, pymupdf, edit_engine\n"
+            "doc = pymupdf.open(sys.argv[1]); line = edit_engine.extract_lines(sys.argv[1])['pages'][0]['lines'][0]\n"
+            "c = edit_engine.choose_font(doc, 0, line, 'Hello again', False, False); print(c.source)\n")
+        path = make_pdf(lambda p, i: p.insert_text((72, 100), 'Hello', fontsize=14, fontname='cf', fontfile=CARLITO))
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        out = subprocess.run([sys.executable, '-c', code, path], cwd=here, env={**os.environ, 'TMPDIR': folder}, capture_output=True, text=True)
+        self.assertEqual(out.stdout.strip(), 'page', out.stderr)
+        self.assertEqual(os.listdir(folder), [])
 
 
 if __name__ == '__main__':
