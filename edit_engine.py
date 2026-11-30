@@ -7,6 +7,7 @@ paths it is given.
 """
 import os
 import re
+import tempfile
 import unicodedata
 from typing import NamedTuple, Optional
 
@@ -29,6 +30,11 @@ _FAMILIES = {
 
 # What a page font name contains -> which open font is its metric match
 _MATCHES = (
+    ('liberationsans', 'liberation-sans'),
+    ('liberationserif', 'liberation-serif'),
+    ('liberationmono', 'liberation-mono'),
+    ('carlito', 'carlito'),
+    ('caladea', 'caladea'),
     ('calibri', 'carlito'),
     ('cambria', 'caladea'),
     ('couriernew', 'liberation-mono'),
@@ -145,3 +151,82 @@ def extract_lines(pdf_path: str) -> dict:
                       'rotation': int(page.rotation), 'lines': lines})
     doc.close()
     return {'pages': pages}
+
+
+class FontChoice(NamedTuple):
+    source: str                 # 'page', 'substitute' or 'builtin'
+    name: str                   # shown to the person, for example 'Carlito'
+    fontfile: Optional[str]     # a font file to draw with, or None for a built-in code
+    builtin: Optional[str]      # PyMuPDF base-14 code when there is no file
+    missing: list               # letters the page's own font lacked, plus any no candidate has
+    note: str                   # one sentence for the report
+
+
+def _letters(text):
+    return sorted({ch for ch in text if not ch.isspace()})
+
+
+def _lacking(font, letters):
+    return [ch for ch in letters if not font.has_glyph(ord(ch))]
+
+
+def _page_font_file(doc, page_no, font_name):
+    """Write the page's own font to a temp file when it is a usable full font; else None."""
+    wanted = _clean(font_name)
+    for item in doc[page_no].get_fonts(full=True):
+        if _clean(item[3]) != wanted:
+            continue
+        if _SUBSET_PREFIX.match(item[3]):
+            return None
+        try:
+            _name, ext, _type, buf = doc.extract_font(item[0])
+        except Exception:
+            return None
+        if not buf or ext not in ('ttf', 'otf'):
+            return None
+        handle = tempfile.NamedTemporaryFile(suffix='.' + ext, delete=False)
+        handle.write(buf)
+        handle.close()
+        return handle.name
+    return None
+
+
+def choose_font(doc, page_no: int, line: dict, new_text: str, bold: bool, italic: bool) -> FontChoice:
+    """One font for a whole edited line: the page's own full font, else its metric match, else a built-in."""
+    import pymupdf
+    letters = _letters(new_text)
+    missing = []
+    style_changed = bool(bold) != bool(line.get('bold')) or bool(italic) != bool(line.get('italic'))
+    styled = ' bold' if bold else ''
+    styled += ' italic' if italic else ''
+
+    if line.get('embedded') and not line.get('subset') and not style_changed:
+        path = _page_font_file(doc, page_no, line.get('font', ''))
+        if path:
+            lacking = _lacking(pymupdf.Font(fontfile=path), letters)
+            if not lacking:
+                return FontChoice('page', line.get('font', ''), path, None, [], 'Used the font from this page')
+            missing = lacking
+
+    sub = substitute_for(line.get('font', ''), bool(bold), bool(italic))
+    if sub:
+        lacking = _lacking(pymupdf.Font(fontfile=sub.path), letters)
+        if not lacking:
+            if style_changed:
+                note = f'Used {sub.display}{styled}, because the page font has no such variant'
+            elif missing:
+                note = f'Used {sub.display} because the page font does not include {len(missing)} of the letters'
+            else:
+                note = f'Used {sub.display}, a close match for {_SUBSET_PREFIX.sub("", line.get("font", "")) or "the page font"}'
+            return FontChoice('substitute', sub.display, sub.path, None, missing, note)
+
+    code = builtin_code(line.get('font', ''), bool(bold), bool(italic))
+    lacking = _lacking(pymupdf.Font(code), letters)
+    gone = sorted(set(missing) | set(lacking))
+    names = {'helv': 'Helvetica', 'hebo': 'Helvetica', 'heit': 'Helvetica', 'hebi': 'Helvetica',
+             'tiro': 'Times', 'tibo': 'Times', 'tiit': 'Times', 'tibi': 'Times',
+             'cour': 'Courier', 'cobo': 'Courier', 'coit': 'Courier', 'cobi': 'Courier'}
+    note = f'Used {names[code]}{styled}'
+    if gone:
+        note += f'; {len(gone)} letter{"s" if len(gone) != 1 else ""} could not be drawn in any available font'
+    return FontChoice('builtin', names[code], None, code, gone, note)

@@ -52,6 +52,10 @@ class SubstituteTests(unittest.TestCase):
         self.assertTrue(os.path.exists(sub.path))
         self.assertTrue(edit_engine.substitute_for('Calibri', False, True).path.endswith('Carlito-Italic.ttf'))
 
+    def test_open_fonts_map_to_themselves(self):
+        self.assertTrue(edit_engine.substitute_for('Carlito-Regular', False, False).path.endswith('Carlito-Regular.ttf'))
+        self.assertTrue(edit_engine.substitute_for('LiberationSerif-Bold', True, False).path.endswith('LiberationSerif-Bold.ttf'))
+
     def test_unknown_family_returns_none(self):
         self.assertIsNone(edit_engine.substitute_for('Papyrus', False, False))
 
@@ -149,6 +153,80 @@ class ExtractLinesTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(len(set(first)), 6)
         self.assertEqual(first[0], 'p0l0')
+
+
+def small_font(chars):
+    """A real TrueType file with only `chars` in it (Carlito cut down), not a PDF subset: the page embeds it whole."""
+    from fontTools import subset
+    opts = subset.Options()
+    opts.layout_features = []
+    font = subset.load_font(CARLITO, opts)
+    sub = subset.Subsetter(opts)
+    sub.populate(text=chars)
+    sub.subset(font)
+    path = os.path.join(tempfile.mkdtemp(), 'Small.ttf')
+    subset.save_font(font, path, opts)
+    return path
+
+
+class ChooseFontTests(unittest.TestCase):
+    ASCII = ''.join(chr(c) for c in range(32, 127))
+
+    def setup_line(self, draw, subset=False, **over):
+        path = make_pdf(draw, subset=subset)
+        doc = pymupdf.open(path)
+        self.addCleanup(doc.close)
+        line = edit_engine.extract_lines(path)['pages'][0]['lines'][0]
+        line.update(over)
+        return doc, line
+
+    def embed(self, fontfile):
+        return lambda p, i: p.insert_text((72, 100), 'Hello', fontsize=14, fontname='cf', fontfile=fontfile)
+
+    def test_full_embedded_font_with_all_letters_is_reused(self):
+        doc, line = self.setup_line(self.embed(CARLITO))
+        choice = edit_engine.choose_font(doc, 0, line, 'Hello again', False, False)
+        self.assertEqual(choice.source, 'page')
+        self.assertTrue(os.path.exists(choice.fontfile))
+        self.assertEqual(choice.missing, [])
+
+    def test_full_embedded_font_missing_a_letter_falls_back_to_substitute_and_lists_it(self):
+        doc, line = self.setup_line(self.embed(small_font(self.ASCII)))
+        choice = edit_engine.choose_font(doc, 0, line, 'Price 5\u20ac', False, False)
+        self.assertEqual(choice.source, 'substitute')
+        self.assertEqual(choice.missing, ['\u20ac'])
+        self.assertIn('Carlito', choice.name)
+
+    def test_subset_font_is_replaced_by_its_metric_match(self):
+        doc, line = self.setup_line(self.embed(CARLITO), subset=True)
+        choice = edit_engine.choose_font(doc, 0, line, 'Hello', False, False)
+        self.assertEqual(choice.source, 'substitute')
+        self.assertIn('Carlito', choice.name)
+        self.assertTrue(choice.fontfile.endswith('Carlito-Regular.ttf'))
+
+    def test_arial_named_font_uses_liberation_sans(self):
+        doc, line = self.setup_line(lambda p, i: p.insert_text((72, 100), 'Hello', fontsize=12, fontname='helv'), font='ArialMT')
+        choice = edit_engine.choose_font(doc, 0, line, 'Hello', False, False)
+        self.assertEqual(choice.source, 'substitute')
+        self.assertIn('Liberation Sans', choice.name)
+
+    def test_unembedded_helvetica_uses_builtin_code(self):
+        doc, line = self.setup_line(lambda p, i: p.insert_text((72, 100), 'Hello', fontsize=12, fontname='helv'))
+        choice = edit_engine.choose_font(doc, 0, line, 'Hello', False, False)
+        self.assertEqual((choice.source, choice.builtin, choice.fontfile), ('builtin', 'helv', None))
+
+    def test_bold_request_on_page_font_uses_substitute_bold_variant(self):
+        doc, line = self.setup_line(self.embed(CARLITO))
+        choice = edit_engine.choose_font(doc, 0, line, 'Hello', True, False)
+        self.assertEqual(choice.source, 'substitute')
+        self.assertTrue(choice.fontfile.endswith('Carlito-Bold.ttf'))
+        self.assertIn('bold', choice.note.lower())
+
+    def test_letter_no_font_has_returns_builtin_and_lists_it(self):
+        doc, line = self.setup_line(lambda p, i: p.insert_text((72, 100), 'Hello', fontsize=12, fontname='helv'))
+        choice = edit_engine.choose_font(doc, 0, line, 'Hello \u6f22', False, False)
+        self.assertEqual(choice.source, 'builtin')
+        self.assertEqual(choice.missing, ['\u6f22'])
 
 
 if __name__ == '__main__':
