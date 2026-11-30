@@ -230,3 +230,48 @@ def choose_font(doc, page_no: int, line: dict, new_text: str, bold: bool, italic
     if gone:
         note += f'; {len(gone)} letter{"s" if len(gone) != 1 else ""} could not be drawn in any available font'
     return FontChoice('builtin', names[code], None, code, gone, note)
+
+
+class Fit(NamedTuple):
+    status: str                 # 'fits', 'shrunk' or 'skipped'
+    size: float                 # the size to draw at
+    scale: float                # size relative to the original
+    reason: Optional[str]       # 'too-wide' when skipped
+
+
+PAGE_MARGIN = 18.0       # points kept free at the right page edge
+OBSTACLE_GAP = 2.0       # points kept free before the next text or picture
+MIN_SCALE = 0.8          # never shrink below 80% of the original size
+
+
+def _room_to_the_right(page, bbox, origin_x):
+    """Points available from the line's origin to the next thing on its row, or the page margin."""
+    limit = page.rect.x1 - PAGE_MARGIN
+    top, bottom, right = bbox[1], bbox[3], bbox[2]
+    for x0, y0, x1, y1, *_ in page.get_text('words'):
+        if x0 >= right - 0.5 and y0 < bottom and y1 > top:
+            limit = min(limit, x0 - OBSTACLE_GAP)
+    for info in page.get_image_info():
+        x0, y0, x1, y1 = info['bbox']
+        if x0 >= right - 0.5 and y0 < bottom and y1 > top:
+            limit = min(limit, x0 - OBSTACLE_GAP)
+    return limit - origin_x
+
+
+def _measure(font, text, size):
+    import pymupdf
+    f = pymupdf.Font(fontfile=font.fontfile) if font.fontfile else pymupdf.Font(font.builtin)
+    return f.text_length(text, fontsize=size)
+
+
+def fit_new_text(page, bbox: list, origin: list, new_text: str, font: FontChoice, size: float) -> Fit:
+    """Does the new text fit on its row? Grow into free space, else shrink to at most 80%, else skip."""
+    room = _room_to_the_right(page, bbox, origin[0])
+    width = _measure(font, new_text, size)
+    if width <= room:
+        return Fit('fits', size, 1.0, None)
+    scale = room / width if width > 0 else 1.0
+    if room > 0 and scale >= MIN_SCALE:
+        shrunk = int(size * scale * 10) / 10.0          # round down to 0.1 pt so it surely fits
+        return Fit('shrunk', shrunk, round(shrunk / size, 3), None)
+    return Fit('skipped', size, 1.0, 'too-wide')

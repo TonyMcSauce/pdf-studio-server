@@ -229,5 +229,74 @@ class ChooseFontTests(unittest.TestCase):
         self.assertEqual(choice.missing, ['\u6f22'])
 
 
+HELV = edit_engine.FontChoice('builtin', 'Helvetica', None, 'helv', [], '')
+
+
+def width_of(text, size=12):
+    return pymupdf.Font('helv').text_length(text, fontsize=size)
+
+
+def text_of_width(target, size=12):
+    """Some Helvetica text that is just over `target` points wide at `size`."""
+    text = 'n'
+    while width_of(text, size) < target:
+        text += 'n'
+    return text
+
+
+class FitTests(unittest.TestCase):
+    def page_with(self, *others):
+        def draw(p, i):
+            p.insert_text((72, 100), 'Hello world', fontsize=12, fontname='helv')
+            for x, y, word in others:
+                p.insert_text((x, y), word, fontsize=12, fontname='helv')
+        doc = pymupdf.open(make_pdf(draw))
+        self.addCleanup(doc.close)
+        line = edit_engine.extract_lines(doc.name)['pages'][0]['lines'][0]
+        return doc[0], line
+
+    def fit(self, page, line, text, size=12):
+        return edit_engine.fit_new_text(page, line['bbox'], line['origin'], text, HELV, size)
+
+    def test_shorter_text_fits_at_full_size(self):
+        page, line = self.page_with()
+        fit = self.fit(page, line, 'Hi')
+        self.assertEqual((fit.status, fit.size, fit.scale, fit.reason), ('fits', 12, 1.0, None))
+
+    def test_longer_text_runs_into_free_space_to_the_right(self):
+        page, line = self.page_with()
+        old_width = line['bbox'][2] - line['bbox'][0]
+        fit = self.fit(page, line, text_of_width(old_width * 1.3))
+        self.assertEqual((fit.status, fit.scale), ('fits', 1.0))
+
+    def test_text_stops_at_the_next_text_block(self):
+        page, line = self.page_with((272, 100, 'BLOCK'))
+        room = 272 - 2 - 72
+        fit = self.fit(page, line, text_of_width(room * 1.1))
+        self.assertEqual(fit.status, 'shrunk')
+        self.assertGreaterEqual(fit.scale, 0.8)
+        self.assertLess(fit.scale, 1.0)
+        self.assertLess(fit.size, 12)
+        self.assertLessEqual(width_of(text_of_width(room * 1.1), fit.size), room + 0.01)
+
+    def test_text_needing_far_more_room_is_skipped(self):
+        page, line = self.page_with((272, 100, 'BLOCK'))
+        room = 272 - 2 - 72
+        fit = self.fit(page, line, text_of_width(room * 1.3))
+        self.assertEqual((fit.status, fit.reason), ('skipped', 'too-wide'))
+
+    def test_text_on_other_lines_does_not_limit_the_room(self):
+        page, line = self.page_with((272, 160, 'BELOW'))
+        old_width = line['bbox'][2] - line['bbox'][0]
+        self.assertEqual(self.fit(page, line, text_of_width(old_width * 2)).status, 'fits')
+
+    def test_page_margin_of_18pt_is_respected(self):
+        page, line = self.page_with()
+        room = 612 - 18 - 72
+        fit = self.fit(page, line, text_of_width(room * 1.1))
+        self.assertEqual(fit.status, 'shrunk')
+        self.assertLessEqual(width_of(text_of_width(room * 1.1), fit.size), room + 0.01)
+
+
 if __name__ == '__main__':
     unittest.main()
