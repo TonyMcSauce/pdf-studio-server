@@ -27,7 +27,11 @@ Each page becomes one slide. Lines of text become real, editable text boxes in t
 
 A deck has one slide size: the first page's. Pages of other sizes are scaled to fit and centered.
 
-A few things deliberately stay in the picture instead of becoming text boxes: text that is slanted or vertical (watermarks, rotated labels), form field values, and any line it overlaps. A scanned PDF's hidden text layer is ignored. If a page cannot be converted with editable text, it becomes a plain picture, and files over 150 pages are asked to be split first.
+A few things deliberately stay in the picture instead of becoming text boxes: text that is slanted or vertical (watermarks, rotated labels), form field values, and any line it overlaps. A scanned PDF's hidden text layer is ignored.
+
+Text that a PDF hides under a solid black box (a "redaction" drawn over the words, which leaves the words in the file) is not brought back: the letters under a nearly black, fully opaque rectangle drawn after them are left out of the slide, and the box stays in the picture. White text on a dark banner, a box drawn before the text, and boxes that are not black or not fully opaque are left alone.
+
+Lines that mix left to right and right to left text keep the page's own order. Each right to left run is in reading order, the runs stay in their on-screen order, and PowerPoint's own display ordering shows the line as the page did. If a page cannot be converted with editable text, it becomes a plain picture, and files over 150 pages are asked to be split first.
 
 ## How Edit PDF works
 

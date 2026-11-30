@@ -365,5 +365,111 @@ class ReviewFixTests(unittest.TestCase):
         self.assertIn('split', result.stderr.lower())
 
 
+DEJAVU = '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'
+HEBREW = '\u05e9\u05dc\u05d5\u05dd'     # shin lamed vav mem, in reading order
+
+
+def deck_xml(prs_path_pdf_pages):
+    """All the XML text of a converted deck, to prove a word is nowhere in the file."""
+    import zipfile
+    folder = tempfile.mkdtemp()
+    src = make_pdf(os.path.join(folder, 'in.pdf'), prs_path_pdf_pages)
+    out = os.path.join(folder, 'out.pptx')
+    convert.to_pptx(src, out)
+    with zipfile.ZipFile(out) as z:
+        return ''.join(z.read(n).decode('utf-8', 'ignore') for n in z.namelist() if n.endswith('.xml')), Presentation(out)
+
+
+class FakeRedactionTests(unittest.TestCase):
+    """A black box drawn over text hides it on the page but leaves it in the file. The slide must not bring it back."""
+
+    @staticmethod
+    def _box_over_text(page):
+        page.insert_text((50, 60), 'Secret under box', fontsize=14, fontname='helv')
+        page.draw_rect(pymupdf.Rect(45, 45, 200, 68), color=None, fill=(0, 0, 0))
+        page.insert_text((50, 200), 'Visible text', fontsize=14, fontname='helv')
+
+    def test_text_under_a_black_box_drawn_over_it_is_not_added(self):
+        xml, prs = deck_xml([(400, 300, self._box_over_text)])
+        self.assertNotIn('Secret', xml)
+        texts = [sh.text_frame.text for sh in text_shapes(prs.slides[0])]
+        self.assertIn('Visible text', texts)
+
+    def test_the_black_box_stays_visible_in_the_picture(self):
+        _, prs = deck_xml([(400, 300, self._box_over_text)])
+        pix = pixmap_of(pictures(prs.slides[0])[0])
+        scale = pix.width / 400
+        dark = count_in(pix, int(60 * scale), int(48 * scale), int(190 * scale), int(66 * scale), lambda r, g, b: r < 40 and g < 40 and b < 40)
+        self.assertGreater(dark, 0.9 * (130 * scale) * (18 * scale))
+
+    def test_white_text_on_a_dark_banner_is_kept(self):
+        def draw(page):
+            page.draw_rect(pymupdf.Rect(45, 100, 300, 130), color=None, fill=(0, 0, 0))
+            page.insert_text((50, 120), 'White on banner', fontsize=14, fontname='helv', color=(1, 1, 1))
+        _, prs = deck_xml([(400, 300, draw)])
+        self.assertIn('White on banner', [sh.text_frame.text for sh in text_shapes(prs.slides[0])])
+
+    def test_only_the_covered_words_are_dropped(self):
+        def draw(page):
+            page.insert_text((50, 60), 'Public SECRETWORD Other', fontsize=14, fontname='helv')
+            start = 50 + pymupdf.get_text_length('Public ', fontname='helv', fontsize=14)
+            end = start + pymupdf.get_text_length('SECRETWORD', fontname='helv', fontsize=14)
+            page.draw_rect(pymupdf.Rect(start - 1, 45, end + 1, 68), color=None, fill=(0, 0, 0))
+        xml, prs = deck_xml([(400, 300, draw)])
+        self.assertNotIn('SECRETWORD', xml)
+        joined = ' '.join(sh.text_frame.text for sh in text_shapes(prs.slides[0]))
+        self.assertIn('Public', joined)
+        self.assertIn('Other', joined)
+
+    def test_a_dark_box_that_is_not_black_or_not_opaque_does_not_hide_text(self):
+        def draw(page):
+            page.insert_text((50, 60), 'Navy box text', fontsize=14, fontname='helv')
+            page.draw_rect(pymupdf.Rect(45, 45, 200, 68), color=None, fill=(0, 0, 0.5))
+            page.insert_text((50, 160), 'Faint box text', fontsize=14, fontname='helv')
+            page.draw_rect(pymupdf.Rect(45, 145, 200, 168), color=None, fill=(0, 0, 0), fill_opacity=0.4)
+        _, prs = deck_xml([(400, 300, draw)])
+        texts = [sh.text_frame.text for sh in text_shapes(prs.slides[0])]
+        self.assertIn('Navy box text', texts)
+        self.assertIn('Faint box text', texts)
+
+    def test_a_black_box_drawn_before_the_text_does_not_hide_it(self):
+        def draw(page):
+            page.draw_rect(pymupdf.Rect(45, 45, 200, 68), color=None, fill=(0, 0, 0))
+            page.insert_text((50, 60), 'Text on top', fontsize=14, fontname='helv', color=(0.9, 0.9, 0.9))
+        _, prs = deck_xml([(400, 300, draw)])
+        self.assertIn('Text on top', [sh.text_frame.text for sh in text_shapes(prs.slides[0])])
+
+
+class MixedDirectionTests(unittest.TestCase):
+    """The page's own order is kept. MuPDF returns each right to left run in reading order and leaves the runs in their
+    on-screen left to right order, and PowerPoint's own bidi display then shows the line as the page did."""
+
+    @staticmethod
+    def _draw(parts):
+        def draw(page):
+            x = 50
+            for text in parts:
+                page.insert_text((x, 80), text, fontsize=14, fontname='dj', fontfile=DEJAVU)
+                x += pymupdf.Font(fontfile=DEJAVU).text_length(text, fontsize=14)
+        return draw
+
+    def boxes(self, parts):
+        prs = convert_pdf([(500, 300, self._draw(parts))])
+        return [sh for sh in text_shapes(prs.slides[0])]
+
+    def test_a_left_to_right_line_with_a_hebrew_word_keeps_its_order(self):
+        boxes = self.boxes(['Hello ', HEBREW[::-1], ' world'])               # a producer draws the Hebrew run reversed
+        self.assertEqual([b.text_frame.text for b in boxes], ['Hello ' + HEBREW + ' world'])
+        self.assertIsNone(boxes[0].text_frame.paragraphs[0]._p.get_or_add_pPr().get('rtl'))
+
+    def test_a_line_that_shows_english_first_keeps_english_first(self):
+        boxes = self.boxes(['hello ', HEBREW[::-1]])
+        self.assertEqual([b.text_frame.text for b in boxes], ['hello ' + HEBREW])
+
+    def test_a_hebrew_only_line_comes_out_in_reading_order(self):
+        boxes = self.boxes([HEBREW[::-1]])
+        self.assertEqual([b.text_frame.text for b in boxes], [HEBREW])
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -356,6 +356,34 @@ def encode_background(pix):
         return png, 'png'
     return pix.tobytes('jpeg', jpg_quality=82), 'jpg'
 
+def covered_chars(page):
+    """Letters hidden under a solid black box that was drawn after them: a fake redaction, which hides text on the
+    page but leaves it in the file. Keys are (letter, x, y) of each letter's origin, rounded to a tenth of a point.
+    Only boxes that are nearly black and fully opaque count, and only for text drawn before the box, so white text on
+    a dark banner (box first, text after) and decorative shapes are untouched."""
+    import pymupdf
+    try:
+        boxes = []
+        for d in page.get_drawings():
+            fill = d.get('fill')
+            if not fill or (d.get('fill_opacity') if d.get('fill_opacity') is not None else 1) < 0.95 or max(fill) > 0.15:
+                continue
+            if not all(item[0] in ('re', 'qu') for item in d['items']):           # a plain rectangle, not a shape
+                continue
+            boxes.append((d['seqno'], pymupdf.Rect(d['rect'])))
+        if not boxes:
+            return set()
+        hidden = set()
+        for span in page.get_texttrace():
+            for letter, _glyph, origin, bbox in span['chars']:
+                centre = pymupdf.Point((bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2)
+                if any(seq > span['seqno'] and rect.contains(centre) for seq, rect in boxes):
+                    hidden.add((chr(letter), round(origin[0], 1), round(origin[1], 1)))
+        return hidden
+    except Exception as err:
+        print(f"[pptx] page {page.number + 1}: could not look for covered text ({err})", file=sys.stderr)
+        return set()
+
 def horizontal_lines(page):
     """Text lines that can become text boxes: visible, reading left to right as displayed, not form-field values,
     and not touching any slanted or vertical text (a watermark, a rotated label). Those stay in the picture, because
@@ -373,8 +401,10 @@ def horizontal_lines(page):
     except Exception:
         widgets = []
 
+    hidden = covered_chars(page)
+    raw_blocks = page.get_text('rawdict')['blocks']
     candidates, slanted = [], False
-    for block in page.get_text('dict')['blocks']:
+    for block in raw_blocks:
         if block.get('type') != 0:
             continue
         for line in block['lines']:
@@ -385,7 +415,7 @@ def horizontal_lines(page):
 
     blockers = []
     if slanted:
-        for block in page.get_text('rawdict')['blocks']:
+        for block in raw_blocks:
             if block.get('type') != 0:
                 continue
             for line in block['lines']:
@@ -394,8 +424,11 @@ def horizontal_lines(page):
 
     lines = []
     for line in candidates:
-        spans = [dict(sp, text=xml_safe(sp['text'])) for sp in line['spans']
-                 if sp.get('alpha', 255) != 0 and xml_safe(sp['text'])]            # alpha 0 is invisible OCR text
+        def shown(sp):                                                             # the span's letters, minus any hidden under a black box
+            return xml_safe(''.join(ch['c'] for ch in sp['chars']
+                                    if (ch['c'], round(ch['origin'][0], 1), round(ch['origin'][1], 1)) not in hidden))
+        spans = [dict(sp, text=shown(sp)) for sp in line['spans']
+                 if sp.get('alpha', 255) != 0 and shown(sp)]                       # alpha 0 is invisible OCR text
         if not ''.join(sp['text'] for sp in spans).strip():
             continue
         raw = pymupdf.Rect(line['bbox'])
