@@ -39,6 +39,10 @@ Copy the service URL into `CFG.SERVER_URL` in `js/core.js` in the PDF Studio fro
 - Maximum file size is 100 MB.
 - `API_KEY` can be set in the environment to require an `X-API-Key` header, but the PDF Studio front end does not send one. Leave it unset unless you add that to the front end.
 
+## Licence
+
+This server is licensed under the GNU Affero General Public License v3.0 (see `LICENSE`). It uses PyMuPDF, which is available under the AGPL-3.0 or a commercial licence from Artifex, and this project uses it under the AGPL-3.0. If you run a modified version of this server for others over a network, the AGPL asks you to offer them your source too. Other dependencies are permissively licensed or compatible: pdf2docx, python-pptx, openpyxl and pdfplumber (MIT), pikepdf (MPL-2.0), and Express, multer and cors (MIT). The PDF Studio front end is a separate program that talks to this server over HTTP and has its own licence.
+
 ## Tests
 
 ```bash
