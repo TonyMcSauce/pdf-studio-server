@@ -1,57 +1,43 @@
 # PDF Studio Server
 
-Converts PDFs to Word, Excel, and PowerPoint using LibreOffice.
-Designed to deploy on Render.com free tier.
+The small companion service behind the server tools in [PDF Studio](https://github.com/TonyMcSauce/PDF_Studio): PDF to Word, Excel and PowerPoint, plus Protect and Unlock. Files are processed in memory and deleted as soon as the result is sent back.
 
 ## Endpoints
 
-| Method | URL | Description |
-|--------|-----|-------------|
+| Method | URL | What it does |
+|--------|-----|--------------|
 | GET | `/` | Health check |
-| POST | `/convert/word` | PDF → DOCX |
-| POST | `/convert/excel` | PDF → XLSX |
-| POST | `/convert/pptx` | PDF → PPTX |
+| GET | `/ping` | Wakes the server (Render's free tier sleeps) |
+| POST | `/convert/word` | PDF to DOCX |
+| POST | `/convert/excel` | PDF to XLSX |
+| POST | `/convert/pptx` | PDF to PPTX |
+| POST | `/encrypt` | Add a password (AES-256) |
+| POST | `/decrypt` | Remove a password you know |
 
-Send your PDF as multipart form data with field name `file`.
+Send the PDF as multipart form data in a field called `file`. Protect uses `userPassword` and `ownerPassword`, Unlock uses `password`. Every response is JSON with the result as base64 in `data`, and spaces are sent while it works so Render's proxy does not time out.
 
-## Deploy to Render (Step by Step)
+## How PDF to PowerPoint works
 
-### 1. Push this folder to GitHub
-```bash
-git init
-git add .
-git commit -m "Initial commit"
-git remote add origin https://github.com/YOUR_USERNAME/pdf-studio-server.git
-git push -u origin main
-```
+Each page becomes one slide. Lines of text become real, editable text boxes in the same place, with the same font, size, bold, italic and colour. Everything else (photos, charts, shapes, backgrounds) is one picture behind the text, drawn without the text so nothing appears twice. Scanned pages have no text, so they become a full-page picture. Text that is not horizontal stays in the picture.
 
-### 2. Create a Render Web Service
-1. Go to https://render.com and sign in
-2. Click **New** → **Web Service**
-3. Connect your GitHub account and select the **pdf-studio-server** repo
-4. Render will auto-detect the `render.yaml` — click **Apply**
-5. Click **Create Web Service**
+A deck has one slide size: the first page's. Pages of other sizes are scaled to fit and centered.
 
-### 3. Wait for the first deploy (~5 minutes)
-Render will:
-- Install LibreOffice (this is why first deploy takes a few minutes)
-- Install Node dependencies
-- Start your server
+## Deploy on Render
 
-### 4. Copy your server URL
-Once deployed, Render gives you a URL like:
-`https://pdf-studio-server-xxxx.onrender.com`
+The service is built from the `Dockerfile`, which installs Node, Python and the Python tools the conversions use (pdf2docx, openpyxl, python-pptx and pikepdf). Create a Web Service on Render from this repository using the Docker runtime. The first deploy takes a few minutes.
 
-Copy this — you'll paste it into your PDF Studio frontend.
-
-### 5. Update your frontend
-In your PDF Studio `script.js`, find this line:
-```js
-const SERVER_URL = 'https://YOUR_RENDER_URL_HERE.onrender.com';
-```
-Replace with your actual Render URL.
+Copy the service URL into `CFG.SERVER_URL` in `js/core.js` in the PDF Studio front end.
 
 ## Notes
-- Free tier sleeps after 15 min of inactivity — first request after sleep takes ~30s
-- Files are never stored — processed in memory and deleted immediately
-- Max file size: 100MB
+
+- The free tier sleeps after 15 minutes without traffic, so the first request after a pause takes about 30 seconds.
+- Maximum file size is 100 MB.
+- `API_KEY` can be set in the environment to require an `X-API-Key` header, but the PDF Studio front end does not send one. Leave it unset unless you add that to the front end.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+They need `pymupdf`, `python-pptx` and `pikepdf` installed with pip.

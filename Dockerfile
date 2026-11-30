@@ -1,6 +1,7 @@
 FROM node:20-bookworm
 
-# Install Python and pdf2docx for PDF→DOCX conversion
+# Python tools behind the conversions: pdf2docx and openpyxl (Word, Excel), python-pptx (PowerPoint),
+# pikepdf (Protect and Unlock). PyMuPDF arrives with pdf2docx.
 RUN apt-get update && \
     apt-get install -y \
       python3 \
@@ -12,7 +13,7 @@ RUN apt-get update && \
       fonts-dejavu \
       fontconfig \
       --no-install-recommends && \
-    pip3 install --break-system-packages pdf2docx pdfplumber openpyxl && \
+    pip3 install --break-system-packages pdf2docx pdfplumber openpyxl python-pptx pikepdf && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 

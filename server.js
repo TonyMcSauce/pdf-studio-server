@@ -101,6 +101,7 @@ function cleanup(dir) {
 const MIME = {
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 };
 
 // ── Streaming converter ───────────────────────────────────────────────────
@@ -192,8 +193,8 @@ app.post('/convert/excel', checkApiKey, rateLimit, upload.single('file'), (req, 
   convertWithKeepAlive(req, res, 'excel', 'xlsx');
 });
 
-app.post('/convert/pptx', checkApiKey, rateLimit, (req, res) => {
-  res.status(501).json({ ok: false, error: 'PDF to PowerPoint coming soon.' });
+app.post('/convert/pptx', checkApiKey, rateLimit, upload.single('file'), (req, res) => {
+  convertWithKeepAlive(req, res, 'pptx', 'pptx');
 });
 
 // ── Encrypt PDF (add password) ─────────────────────────────────────────────
