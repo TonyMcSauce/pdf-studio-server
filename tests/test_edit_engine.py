@@ -5,7 +5,25 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import pymupdf  # noqa: E402
+import tempfile  # noqa: E402
 import edit_engine  # noqa: E402
+
+CARLITO = '/usr/share/fonts/truetype/crosextra/Carlito-Regular.ttf'
+DEJAVU = '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'
+
+
+def make_pdf(draw, pages=1, width=612, height=792, subset=False):
+    """Build a PDF in a temp folder. draw(page, index) puts content on each page. Returns its path."""
+    doc = pymupdf.open()
+    for i in range(pages):
+        draw(doc.new_page(width=width, height=height), i)
+    if subset:
+        doc.subset_fonts()
+    path = os.path.join(tempfile.mkdtemp(), 'in.pdf')
+    doc.save(path)
+    doc.close()
+    return path
 
 
 class SubstituteTests(unittest.TestCase):
@@ -50,6 +68,87 @@ class SubstituteTests(unittest.TestCase):
     def test_ink_hex_formats_a_packed_color(self):
         self.assertEqual(edit_engine.ink_hex(0xff0000), '#ff0000')
         self.assertEqual(edit_engine.ink_hex(0), '#000000')
+
+
+class ExtractLinesTests(unittest.TestCase):
+    def first_line(self, path, page=0):
+        return edit_engine.extract_lines(path)['pages'][page]['lines'][0]
+
+    def test_returns_one_line_with_font_size_color_and_origin(self):
+        path = make_pdf(lambda p, i: p.insert_text((72, 100), 'Hello world', fontsize=11, fontname='helv', color=(1, 0, 0)))
+        out = edit_engine.extract_lines(path)
+        page = out['pages'][0]
+        self.assertEqual((page['pageIndex'], page['width'], page['height'], page['rotation']), (0, 612, 792, 0))
+        self.assertEqual(len(page['lines']), 1)
+        line = page['lines'][0]
+        self.assertEqual(line['origin'], [72.0, 100.0])
+        self.assertEqual(line['size'], 11)
+        self.assertEqual(line['color'], '#ff0000')
+        self.assertEqual(line['text'], 'Hello world')
+        self.assertEqual(line['font'], 'Helvetica')
+        self.assertTrue(line['editable'])
+        self.assertIsNone(line['reason'])
+        self.assertEqual(len(line['bbox']), 4)
+
+    def test_bold_and_italic_flags_come_from_the_font(self):
+        path = make_pdf(lambda p, i: p.insert_text((72, 100), 'Strong', fontsize=12, fontname='hebi'))
+        line = self.first_line(path)
+        self.assertTrue(line['bold'])
+        self.assertTrue(line['italic'])
+        plain = self.first_line(make_pdf(lambda p, i: p.insert_text((72, 100), 'Plain', fontsize=12, fontname='helv')))
+        self.assertFalse(plain['bold'])
+        self.assertFalse(plain['italic'])
+
+    def test_subset_embedded_font_is_marked_subset_and_embedded(self):
+        path = make_pdf(lambda p, i: p.insert_text((72, 100), 'Hello', fontsize=14, fontname='cf', fontfile=CARLITO), subset=True)
+        line = self.first_line(path)
+        self.assertTrue(line['embedded'])
+        self.assertTrue(line['subset'])
+        self.assertIn('Carlito', line['font'])
+
+    def test_full_embedded_font_is_not_subset(self):
+        path = make_pdf(lambda p, i: p.insert_text((72, 100), 'Hello', fontsize=14, fontname='cf', fontfile=CARLITO))
+        line = self.first_line(path)
+        self.assertTrue(line['embedded'])
+        self.assertFalse(line['subset'])
+
+    def test_unembedded_base14_is_not_embedded(self):
+        line = self.first_line(make_pdf(lambda p, i: p.insert_text((72, 100), 'Hello', fontsize=12, fontname='helv')))
+        self.assertFalse(line['embedded'])
+        self.assertFalse(line['subset'])
+
+    def test_rotated_page_lines_are_not_editable(self):
+        def draw(p, i):
+            p.insert_text((72, 100), 'Rotated page', fontsize=12, fontname='helv')
+            p.set_rotation(90)
+        out = edit_engine.extract_lines(make_pdf(draw))
+        self.assertEqual(out['pages'][0]['rotation'], 90)
+        line = out['pages'][0]['lines'][0]
+        self.assertFalse(line['editable'])
+        self.assertEqual(line['reason'], 'rotated-page')
+
+    def test_vertical_line_is_not_editable(self):
+        path = make_pdf(lambda p, i: p.insert_text((300, 400), 'Sideways', fontsize=12, fontname='helv', rotate=90))
+        line = self.first_line(path)
+        self.assertFalse(line['editable'])
+        self.assertEqual(line['reason'], 'vertical-text')
+
+    def test_arabic_line_is_not_editable(self):
+        path = make_pdf(lambda p, i: p.insert_text((72, 100), '\u0645\u0631\u062d\u0628\u0627', fontsize=14, fontname='dj', fontfile=DEJAVU))
+        line = self.first_line(path)
+        self.assertFalse(line['editable'])
+        self.assertEqual(line['reason'], 'right-to-left')
+
+    def test_line_ids_are_unique_and_stable_between_calls(self):
+        def draw(p, i):
+            for n in range(3):
+                p.insert_text((72, 100 + 30 * n), f'Line {n} on page {i}', fontsize=12, fontname='helv')
+        path = make_pdf(draw, pages=2)
+        first = [l['id'] for pg in edit_engine.extract_lines(path)['pages'] for l in pg['lines']]
+        second = [l['id'] for pg in edit_engine.extract_lines(path)['pages'] for l in pg['lines']]
+        self.assertEqual(first, second)
+        self.assertEqual(len(set(first)), 6)
+        self.assertEqual(first[0], 'p0l0')
 
 
 if __name__ == '__main__':
