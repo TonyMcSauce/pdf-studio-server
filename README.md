@@ -29,7 +29,7 @@ A few things deliberately stay in the picture instead of becoming text boxes: te
 
 ## Deploy on Render
 
-The service is built from the `Dockerfile` on the `v1` branch. It installs Node, Python and the Python tools the conversions use (pdf2docx, openpyxl, python-pptx, pikepdf and PyMuPDF). Create a Web Service on Render from this repository using the Docker runtime. The first deploy takes a few minutes.
+The service is built from the `Dockerfile` on the `main` branch. It installs Node, Python and the Python tools the conversions use (pdf2docx, openpyxl, python-pptx, pikepdf and PyMuPDF). Create a Web Service on Render from this repository using the Docker runtime. The first deploy takes a few minutes.
 
 Copy the service URL into `CFG.SERVER_URL` in `js/core.js` in the PDF Studio front end.
 
