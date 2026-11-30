@@ -8,6 +8,8 @@ Usage:
 """
 import sys
 import os
+import re
+import math
 
 def to_word(input_pdf, output_docx):
     import fitz  # pymupdf
@@ -103,6 +105,35 @@ def decrypt_pdf(input_pdf, output_pdf, pwd):
     with pdf:
         pdf.save(output_pdf)   # saved without encryption, so it opens with no password
     print(f"OK: {output_pdf}")
+
+# ── PDF to PowerPoint helpers ───────────────────────────────────────────────
+EMU_PER_PT = 12700
+
+def clean_font_name(name):
+    """Font name as PowerPoint knows it: no subset prefix or style suffix, standard PDF fonts mapped to common ones."""
+    base = re.split(r'[-,]', re.sub(r'^[A-Z]{6}\+', '', name or ''), maxsplit=1)[0].strip()
+    low = base.lower()
+    if not base or low == 'helvetica':
+        return 'Arial'
+    if low == 'times' or low.startswith('timesnewroman'):
+        return 'Times New Roman'
+    if low == 'courier':
+        return 'Courier New'
+    return base
+
+def rgb_from_int(color):
+    """PyMuPDF packs a colour as 0xRRGGBB."""
+    return ((color >> 16) & 255, (color >> 8) & 255, color & 255)
+
+def is_horizontal(dx, dy):
+    """True when a text direction points left to right, within 1 degree."""
+    return dx > 0 and abs(math.degrees(math.atan2(dy, dx))) <= 1.0
+
+_XML_BAD = re.compile('[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]')
+
+def xml_safe(text):
+    """Drop characters XML 1.0 cannot hold, which python-pptx refuses."""
+    return _XML_BAD.sub('', text)
 
 if __name__ == '__main__':
     if len(sys.argv) < 4:
