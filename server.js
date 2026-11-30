@@ -252,7 +252,10 @@ app.post('/decrypt', checkApiKey, rateLimit, upload.single('file'), (req, res) =
   if (!req.file) return res.status(400).json({ ok: false, error: 'No file uploaded.' });
   if (req.file.mimetype !== 'application/pdf') return res.status(400).json({ ok: false, error: 'PDF files only.' });
 
-  const currentPwd = (req.body.password || '').trim();
+  // Try the password exactly as typed first (it may really start or end with a space), then without edge spaces
+  // (files protected through PDF Studio were saved that way).
+  const typedPwd = String(req.body.password || '');
+  const candidates = typedPwd !== typedPwd.trim() ? [typedPwd, typedPwd.trim()] : [typedPwd];
 
   const tmpDir  = fs.mkdtempSync(path.join(os.tmpdir(), 'pdfdec-'));
   const inFile  = path.join(tmpDir, 'input.pdf');
@@ -272,11 +275,13 @@ app.post('/decrypt', checkApiKey, rateLimit, upload.single('file'), (req, res) =
   // Same fix as /encrypt — execFile, argv array, no shell involved.
   const scriptPath = path.join(__dirname, 'convert.py');
 
-  execFile('python3', [scriptPath, 'decrypt', inFile, outFile, currentPwd], { timeout: 60000 }, (err, stdout, stderr) => {
+  const tryDecrypt = (i) => execFile('python3', [scriptPath, 'decrypt', inFile, outFile, candidates[i]], { timeout: 60000 }, (err, stdout, stderr) => {
+    const failed = err || !fs.existsSync(outFile);
+    const msg = stderr?.trim() || err?.message || 'Decryption failed';
+    if (failed && /incorrect password/i.test(msg) && i + 1 < candidates.length) return tryDecrypt(i + 1);
     clearInterval(heartbeat);
-    if (err || !fs.existsSync(outFile)) {
+    if (failed) {
       cleanup(tmpDir);
-      const msg = stderr?.trim() || err?.message || 'Decryption failed';
       const isBadPwd = /incorrect password/i.test(msg);
       res.end(JSON.stringify({ ok: false, error: isBadPwd ? 'Incorrect password.' : msg }));
       return;
@@ -290,6 +295,7 @@ app.post('/decrypt', checkApiKey, rateLimit, upload.single('file'), (req, res) =
       res.end(JSON.stringify({ ok: false, error: e.message }));
     }
   });
+  tryDecrypt(0);
 });
 
 // ── Start ─────────────────────────────────────────────────────────────────

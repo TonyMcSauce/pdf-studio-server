@@ -94,9 +94,19 @@ def encrypt_pdf(input_pdf, output_pdf, user_pwd, owner_pwd):
         ))
     print(f"OK: {output_pdf}")
 
+def decrypt_pdf(input_pdf, output_pdf, pwd):
+    import pikepdf
+    try:
+        pdf = pikepdf.open(input_pdf, password=pwd)
+    except pikepdf.PasswordError:
+        raise Exception("Incorrect password")
+    with pdf:
+        pdf.save(output_pdf)   # saved without encryption, so it opens with no password
+    print(f"OK: {output_pdf}")
+
 if __name__ == '__main__':
     if len(sys.argv) < 4:
-        print("Usage: convert.py <word|excel|encrypt> <input.pdf> <out> [user_pwd [owner_pwd]]", file=sys.stderr)
+        print("Usage: convert.py <word|excel|encrypt|decrypt> <input.pdf> <out> [user_pwd [owner_pwd]]  (decrypt takes the current password)", file=sys.stderr)
         sys.exit(1)
 
     mode, inp, out = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -114,6 +124,8 @@ if __name__ == '__main__':
             u = sys.argv[4] if len(sys.argv) > 4 else ''
             o = sys.argv[5] if len(sys.argv) > 5 else u
             encrypt_pdf(inp, out, u, o)
+        elif mode == 'decrypt':
+            decrypt_pdf(inp, out, sys.argv[4] if len(sys.argv) > 4 else '')
         else:
             print(f"Unknown mode: {mode}", file=sys.stderr)
             sys.exit(1)
