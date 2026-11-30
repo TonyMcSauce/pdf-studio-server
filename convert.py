@@ -135,9 +135,98 @@ def xml_safe(text):
     """Drop characters XML 1.0 cannot hold, which python-pptx refuses."""
     return _XML_BAD.sub('', text)
 
+def encode_background(pix):
+    """Bytes and file type for a page picture."""
+    return pix.tobytes('png'), 'png'
+
+def horizontal_lines(page):
+    """Text lines that read left to right as displayed, with the position in both page and displayed coordinates."""
+    import pymupdf
+    to_view = page.rotation_matrix
+    origin = pymupdf.Point(0, 0) * to_view
+    lines = []
+    for block in page.get_text('dict')['blocks']:
+        if block.get('type') != 0:
+            continue
+        for line in block['lines']:
+            shown = pymupdf.Point(*line['dir']) * to_view
+            if not is_horizontal(shown.x - origin.x, shown.y - origin.y):
+                continue
+            spans = [dict(sp, text=xml_safe(sp['text'])) for sp in line['spans'] if xml_safe(sp['text'])]
+            if not ''.join(sp['text'] for sp in spans).strip():
+                continue
+            raw = pymupdf.Rect(line['bbox'])
+            lines.append({'raw_rect': raw, 'rect': raw * to_view, 'spans': spans})
+    return lines
+
+def render_page(page, scale=2.0):
+    """The whole page as a picture."""
+    import pymupdf
+    return encode_background(page.get_pixmap(matrix=pymupdf.Matrix(scale, scale)))
+
+def render_page_without_text(page, lines, scale=2.0):
+    """The page as a picture with the given text lines removed, photos and graphics untouched.
+    Works on a one-page copy so `page` itself is never changed."""
+    import pymupdf
+    scratch = pymupdf.open()
+    try:
+        scratch.insert_pdf(page.parent, from_page=page.number, to_page=page.number)
+        copy = scratch[0]
+        for line in lines:
+            copy.add_redact_annot(line['raw_rect'], fill=False)
+        copy.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                              graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+                              text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+        return render_page(copy, scale)
+    finally:
+        scratch.close()
+
+def to_pptx(input_pdf, output_pptx):
+    """One slide per page: a text-free picture of the page with each line of text on top as an editable text box."""
+    import pymupdf
+    from io import BytesIO
+    from pptx import Presentation
+    from pptx.dml.color import RGBColor
+    from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE
+    from pptx.util import Emu, Pt
+
+    doc = pymupdf.open(input_pdf)
+    first = doc[0].rect
+    prs = Presentation()
+    prs.slide_width = Emu(round(first.width * EMU_PER_PT))
+    prs.slide_height = Emu(round(first.height * EMU_PER_PT))
+    blank = prs.slide_layouts[6]
+
+    for page in doc:
+        slide = prs.slides.add_slide(blank)
+        lines = horizontal_lines(page)
+        data, _ = render_page_without_text(page, lines) if lines else render_page(page)
+        slide.shapes.add_picture(BytesIO(data), 0, 0, prs.slide_width, prs.slide_height)
+        for line in lines:
+            r = line['rect']
+            box = slide.shapes.add_textbox(Emu(round(r.x0 * EMU_PER_PT)), Emu(round(r.y0 * EMU_PER_PT)),
+                                           Emu(round(r.width * EMU_PER_PT)), Emu(round(r.height * EMU_PER_PT)))
+            frame = box.text_frame
+            frame.word_wrap = False
+            frame.auto_size = MSO_AUTO_SIZE.NONE
+            frame.vertical_anchor = MSO_ANCHOR.TOP
+            frame.margin_left = frame.margin_right = frame.margin_top = frame.margin_bottom = 0
+            paragraph = frame.paragraphs[0]
+            for span in line['spans']:
+                run = paragraph.add_run()
+                run.text = span['text']
+                run.font.name = clean_font_name(span['font'])
+                run.font.size = Pt(span['size'])
+                run.font.bold = bool(span['flags'] & 16)
+                run.font.italic = bool(span['flags'] & 2)
+                run.font.color.rgb = RGBColor(*rgb_from_int(span['color']))
+
+    prs.save(output_pptx)
+    print(f"OK: {output_pptx}")
+
 if __name__ == '__main__':
     if len(sys.argv) < 4:
-        print("Usage: convert.py <word|excel|encrypt|decrypt> <input.pdf> <out> [user_pwd [owner_pwd]]  (decrypt takes the current password)", file=sys.stderr)
+        print("Usage: convert.py <word|excel|pptx|encrypt|decrypt> <input.pdf> <out> [user_pwd [owner_pwd]]  (decrypt takes the current password)", file=sys.stderr)
         sys.exit(1)
 
     mode, inp, out = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -151,6 +240,8 @@ if __name__ == '__main__':
             to_word(inp, out)
         elif mode == 'excel':
             to_excel(inp, out)
+        elif mode == 'pptx':
+            to_pptx(inp, out)
         elif mode == 'encrypt':
             u = sys.argv[4] if len(sys.argv) > 4 else ''
             o = sys.argv[5] if len(sys.argv) > 5 else u
