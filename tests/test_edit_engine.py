@@ -298,5 +298,157 @@ class FitTests(unittest.TestCase):
         self.assertLessEqual(width_of(text_of_width(room * 1.1), fit.size), room + 0.01)
 
 
+class ApplyJobTests(unittest.TestCase):
+    def build(self, draw, **kw):
+        return make_pdf(draw, **kw)
+
+    def edit_for(self, path, index=0, page=0, **over):
+        line = edit_engine.extract_lines(path)['pages'][page]['lines'][index]
+        edit = {'id': line['id'], 'page': page, 'bbox': line['bbox'], 'origin': line['origin'],
+                'newText': 'Replaced', 'size': line['size'], 'color': line['color'],
+                'bold': line['bold'], 'italic': line['italic'], 'font': line['font'],
+                'embedded': line['embedded'], 'subset': line['subset'], 'editable': line['editable']}
+        edit.update(over)
+        return edit
+
+    def run_job(self, path, edits=(), redactions=()):
+        out = os.path.join(tempfile.mkdtemp(), 'out.pdf')
+        report = edit_engine.apply_edit_job(path, out, list(edits), list(redactions))
+        doc = pymupdf.open(out)
+        self.addCleanup(doc.close)
+        return doc, report
+
+    def three_lines(self, p, i):
+        p.insert_text((72, 100), 'Original headline', fontsize=14, fontname='helv')
+        p.insert_text((72, 114), 'Line right below', fontsize=14, fontname='helv')
+        p.insert_text((72, 300), 'Far away text', fontsize=11, fontname='helv')
+
+    def test_old_text_is_gone_and_new_text_is_present(self):
+        path = self.build(self.three_lines)
+        doc, report = self.run_job(path, [self.edit_for(path, 0)])
+        text = doc[0].get_text()
+        self.assertNotIn('Original headline', text)
+        self.assertIn('Replaced', text)
+        self.assertEqual((report[0]['status'], report[0]['fontSource'], report[0]['scale']), ('applied', 'builtin', 1.0))
+
+    def test_new_text_baseline_is_within_one_point_of_original(self):
+        path = self.build(self.three_lines)
+        doc, _ = self.run_job(path, [self.edit_for(path, 2)])
+        spans = [sp for b in doc[0].get_text('dict')['blocks'] for l in b['lines'] for sp in l['spans'] if 'Replaced' in sp['text']]
+        self.assertAlmostEqual(spans[0]['origin'][1], 300.0, delta=1.0)
+        self.assertAlmostEqual(spans[0]['origin'][0], 72.0, delta=1.0)
+
+    def test_neighbour_lines_are_untouched(self):
+        path = self.build(self.three_lines)
+        doc, _ = self.run_job(path, [self.edit_for(path, 0)])
+        text = doc[0].get_text()
+        self.assertIn('Line right below', text)
+        self.assertIn('Far away text', text)
+
+    def test_skipped_edit_leaves_old_text_and_reports_too_wide(self):
+        def draw(p, i):
+            p.insert_text((72, 100), 'Short', fontsize=12, fontname='helv')
+            p.insert_text((140, 100), 'BLOCK', fontsize=12, fontname='helv')
+        path = self.build(draw)
+        doc, report = self.run_job(path, [self.edit_for(path, 0, newText='A very long replacement that cannot fit here')])
+        self.assertIn('Short', doc[0].get_text())
+        self.assertEqual((report[0]['status'], report[0]['reason']), ('skipped', 'too-wide'))
+
+    def test_punctuation_and_descenders_are_removed_too(self):
+        def draw(p, i):
+            p.insert_text((72, 100), 'Total: 12.50, gypsy -', fontsize=14, fontname='helv')
+            p.insert_text((72, 114), 'Line right below', fontsize=14, fontname='helv')
+        path = self.build(draw)
+        doc, _ = self.run_job(path, [self.edit_for(path, 0, newText='X')])
+        text = doc[0].get_text()
+        for left_over in ('Total', '12', '.50', 'gypsy', ' -'):
+            self.assertNotIn(left_over, text)
+        self.assertIn('Line right below', text)
+
+    def test_empty_new_text_removes_the_line(self):
+        path = self.build(self.three_lines)
+        doc, report = self.run_job(path, [self.edit_for(path, 2, newText='   ')])
+        self.assertNotIn('Far away text', doc[0].get_text())
+        self.assertEqual((report[0]['status'], report[0]['removed']), ('applied', True))
+
+    def test_edit_on_a_different_page_does_not_touch_others(self):
+        def draw(p, i):
+            p.insert_text((72, 100), f'Page {i} heading', fontsize=12, fontname='helv')
+        path = self.build(draw, pages=2)
+        doc, _ = self.run_job(path, [self.edit_for(path, 0, page=1)])
+        self.assertIn('Page 0 heading', doc[0].get_text())
+        self.assertNotIn('Page 1 heading', doc[1].get_text())
+        self.assertIn('Replaced', doc[1].get_text())
+
+    def test_redaction_removes_text_and_keeps_other_text_selectable(self):
+        path = self.build(self.three_lines)
+        line = edit_engine.extract_lines(path)['pages'][0]['lines'][0]
+        doc, report = self.run_job(path, redactions=[{'id': 'r1', 'page': 0, 'bbox': line['bbox'], 'color': '#000000'}])
+        text = doc[0].get_text()
+        self.assertNotIn('Original headline', text)
+        self.assertIn('Far away text', text)
+        self.assertEqual(len(doc[0].get_images()), 0)
+        self.assertEqual(report, [])
+
+    def test_redaction_blanks_pixels_of_an_image_under_the_box(self):
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 100, 100), False)
+        pix.set_rect(pix.irect, (255, 0, 0))
+        def draw(p, i):
+            p.insert_image(pymupdf.Rect(100, 100, 300, 300), pixmap=pix)
+            p.insert_text((72, 60), 'Caption stays', fontsize=12, fontname='helv')
+        path = self.build(draw)
+        doc, _ = self.run_job(path, redactions=[{'id': 'r1', 'page': 0, 'bbox': [100, 100, 200, 300], 'color': '#000000'}])
+        self.assertEqual(len(doc[0].get_images()), 1)
+        shot = doc[0].get_pixmap(clip=pymupdf.Rect(110, 120, 190, 280), dpi=72)
+        self.assertEqual(shot.pixel(40, 80), (0, 0, 0))
+        right = doc[0].get_pixmap(clip=pymupdf.Rect(210, 120, 290, 280), dpi=72)
+        self.assertEqual(right.pixel(40, 80), (255, 0, 0))
+        self.assertIn('Caption stays', doc[0].get_text())
+
+    def test_redaction_over_an_edited_line_removes_the_new_text_too(self):
+        path = self.build(self.three_lines)
+        edit = self.edit_for(path, 2)
+        doc, _ = self.run_job(path, [edit], [{'id': 'r1', 'page': 0, 'bbox': edit['bbox'], 'color': '#000000'}])
+        self.assertNotIn('Replaced', doc[0].get_text())
+        self.assertNotIn('Far away text', doc[0].get_text())
+
+    def test_vector_graphics_under_an_edit_box_survive(self):
+        def draw(p, i):
+            p.draw_rect(pymupdf.Rect(60, 80, 400, 110), color=None, fill=(0.9, 0.9, 0.2))
+            p.insert_text((72, 100), 'On yellow', fontsize=12, fontname='helv')
+        path = self.build(draw)
+        doc, _ = self.run_job(path, [self.edit_for(path, 0)])
+        self.assertGreaterEqual(len(doc[0].get_drawings()), 1)
+        shot = doc[0].get_pixmap(clip=pymupdf.Rect(350, 85, 390, 105), dpi=72)
+        for got, want in zip(shot.pixel(5, 5), (230, 230, 51)):
+            self.assertAlmostEqual(got, want, delta=1)
+
+    def test_backgrounds_are_sampled_before_removal(self):
+        def draw(p, i):
+            p.draw_rect(pymupdf.Rect(60, 80, 400, 110), color=None, fill=(0.8, 0.9, 1.0))
+            p.insert_text((72, 100), 'Tinted line', fontsize=12, fontname='helv')
+        path = self.build(draw)
+        doc, _ = self.run_job(path, [self.edit_for(path, 0, newText='X')])
+        shot = doc[0].get_pixmap(clip=pymupdf.Rect(150, 85, 160, 105), dpi=72)
+        for got, want in zip(shot.pixel(5, 5), (204, 230, 255)):
+            self.assertAlmostEqual(got, want, delta=1)
+
+    def test_edit_with_unsupported_line_is_skipped_with_reason_unsupported(self):
+        def draw(p, i):
+            p.insert_text((72, 100), 'Rotated page', fontsize=12, fontname='helv')
+            p.set_rotation(90)
+        path = self.build(draw)
+        doc, report = self.run_job(path, [self.edit_for(path, 0)])
+        self.assertEqual((report[0]['status'], report[0]['reason']), ('skipped', 'unsupported'))
+        self.assertIn('Rotated page', doc[0].get_text())
+
+    def test_unknown_page_is_skipped_not_a_crash(self):
+        path = self.build(self.three_lines)
+        edit = self.edit_for(path, 0)
+        edit['page'] = 7
+        doc, report = self.run_job(path, [edit])
+        self.assertEqual((report[0]['status'], report[0]['reason']), ('skipped', 'unsupported'))
+
+
 if __name__ == '__main__':
     unittest.main()

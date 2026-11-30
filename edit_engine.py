@@ -275,3 +275,93 @@ def fit_new_text(page, bbox: list, origin: list, new_text: str, font: FontChoice
         shrunk = int(size * scale * 10) / 10.0          # round down to 0.1 pt so it surely fits
         return Fit('shrunk', shrunk, round(shrunk / size, 3), None)
     return Fit('skipped', size, 1.0, 'too-wide')
+
+
+def _hex_rgb01(hex_str):
+    h = (hex_str or '#000000').lstrip('#')
+    if len(h) == 3:
+        h = ''.join(c * 2 for c in h)
+    n = int(h, 16)
+    return ((n >> 16 & 255) / 255.0, (n >> 8 & 255) / 255.0, (n & 255) / 255.0)
+
+
+def _report(edit_id, status, **over):
+    base = {'id': edit_id, 'status': status, 'removed': False, 'fontSource': None, 'fontName': None,
+            'missing': [], 'scale': 1.0, 'reason': None, 'note': ''}
+    base.update(over)
+    return base
+
+
+def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: list) -> list:
+    """Text edits first (old text removed from the page, new text drawn at the same baseline), then
+    redactions with true removal. Returns one report entry per edit, plus one per redaction that failed.
+    The server trusts its own extraction: a line is found by its id, so a client cannot aim at other
+    coordinates than the ones the server reported."""
+    import pymupdf
+    lines = {}
+    for pg in extract_lines(input_pdf)['pages']:
+        for ln in pg['lines']:
+            lines[ln['id']] = ln
+    doc = pymupdf.open(input_pdf)
+    report = []
+    work = {}                                            # page number -> planned edits
+    for n, e in enumerate(edits):
+        eid = e.get('id', f'edit{n}')
+        line = lines.get(eid)
+        match = re.match(r'^p(\d+)l\d+$', str(eid))
+        if not line or not match or int(match.group(1)) != e.get('page') or not line['editable']:
+            report.append(_report(eid, 'skipped', reason='unsupported', note='This line cannot be edited'))
+            continue
+        pno = int(match.group(1))
+        new_text = re.sub(r'\s+', ' ', str(e.get('newText') or '')).strip()
+        if not new_text:
+            work.setdefault(pno, []).append((eid, line, None, None, None))
+            report.append(_report(eid, 'applied', removed=True, note='Line removed'))
+            continue
+        bold = bool(e.get('bold', line['bold']))
+        italic = bool(e.get('italic', line['italic']))
+        size = float(e.get('size') or line['size'])
+        choice = choose_font(doc, pno, line, new_text, bold, italic)
+        fit = fit_new_text(doc[pno], line['bbox'], line['origin'], new_text, choice, size)
+        if fit.status == 'skipped':
+            report.append(_report(eid, 'skipped', reason=fit.reason, fontSource=choice.source, fontName=choice.name,
+                                  missing=choice.missing, note='The new text is too wide to fit; the line was left unchanged'))
+            continue
+        work.setdefault(pno, []).append((eid, line, new_text, choice, (fit.size, e.get('color') or line['color'])))
+        note = choice.note + ('' if fit.status == 'fits' else f'. Shrunk to {round(fit.scale * 100)}% to fit')
+        report.append(_report(eid, 'applied', fontSource=choice.source, fontName=choice.name,
+                              missing=choice.missing, scale=fit.scale, note=note))
+
+    for pno, items in work.items():
+        page = doc[pno]
+        for _eid, line, _text, _choice, _style in items:
+            x0, _y0, x1, _y1 = line['bbox']
+            oy, size = line['origin'][1], line['size']
+            # A thin band through the middle of the letters. Every old letter's box crosses it, but the lines above and
+            # below, whose boxes overlap this one when text is set tightly, do not.
+            page.add_redact_annot(pymupdf.Rect(x0, oy - 0.4 * size, x1, oy - 0.1 * size), fill=False)     # no fill: the page keeps its own background
+        page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE)
+        for k, (_eid, line, text, choice, style) in enumerate(items):
+            if text is None:
+                continue
+            size, color = style
+            alias = f'ed{pno}x{k}'
+            page.insert_text(tuple(line['origin']), text, fontsize=size, color=_hex_rgb01(color),
+                             fontname=choice.builtin or alias, fontfile=choice.fontfile)
+
+    by_page = {}
+    for r in redactions:
+        pno = r.get('page')
+        if not isinstance(pno, int) or not 0 <= pno < len(doc):
+            report.append(_report(r.get('id', ''), 'skipped', reason='unsupported', note='This redaction is on a page that does not exist'))
+            continue
+        by_page.setdefault(pno, []).append(r)
+    for pno, items in by_page.items():
+        page = doc[pno]
+        for r in items:
+            page.add_redact_annot(pymupdf.Rect(*r['bbox']), fill=_hex_rgb01(r.get('color', '#000000')))
+        page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS, graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED)
+
+    doc.save(output_pdf, garbage=3, deflate=True)
+    doc.close()
+    return report
