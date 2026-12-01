@@ -85,6 +85,8 @@ def _family_class(font_name):
     name = _clean(font_name)
     if 'courier' in name or 'mono' in name:
         return 'mono'
+    if 'sans' in name or 'gothic' in name:          # checked first: 'Microsoft Sans Serif' is a sans font
+        return 'sans'
     if 'times' in name or 'georgia' in name or 'serif' in name or 'roman' in name:
         return 'serif'
     return 'sans'
@@ -92,13 +94,8 @@ def _family_class(font_name):
 
 def builtin_code(font_name: str, bold: bool, italic: bool) -> str:
     """PyMuPDF's built-in base-14 code (helv, tiro, cour and their styles) closest to a font name."""
-    name = _clean(font_name)
-    if 'courier' in name or 'mono' in name:
-        row = ('cour', 'cobo', 'coit', 'cobi')
-    elif 'times' in name or 'georgia' in name or 'serif' in name or 'roman' in name:
-        row = ('tiro', 'tibo', 'tiit', 'tibi')
-    else:
-        row = ('helv', 'hebo', 'heit', 'hebi')
+    kind = _family_class(font_name)
+    row = {'mono': ('cour', 'cobo', 'coit', 'cobi'), 'serif': ('tiro', 'tibo', 'tiit', 'tibi')}.get(kind, ('helv', 'hebo', 'heit', 'hebi'))
     return row[(1 if bold else 0) + (2 if italic else 0)]
 
 
@@ -118,6 +115,34 @@ def _page_font_table(doc, page):
 
 def _is_right_to_left(text):
     return any(unicodedata.bidirectional(ch) in ('R', 'AL') for ch in text)
+
+
+def _line_runs(spans, fonts):
+    """A line's spans as runs, each with its own style. Whitespace only spans join the run before them (or after, at the start)."""
+    runs = []
+    for sp in spans:
+        text = sp.get('text', '')
+        if not text:
+            continue
+        if not text.strip() and runs:
+            runs[-1]['text'] += text
+            continue
+        name = sp.get('font', '')
+        low = name.lower()
+        flags = sp.get('flags', 0)
+        info = fonts.get(_clean(name), {'embedded': False, 'subset': False})      # names differ in spaces and hyphens between the two lists
+        runs.append({'text': text, 'font': name, 'size': float(sp.get('size', 12)), 'color': ink_hex(sp.get('color', 0)),
+                     'bold': bool(flags & 16) or 'bold' in low, 'italic': bool(flags & 2) or 'italic' in low or 'oblique' in low,
+                     'embedded': info['embedded'], 'subset': info['subset']})
+    if len(runs) > 1 and not runs[0]['text'].strip():
+        runs[1]['text'] = runs[0]['text'] + runs[1]['text']
+        runs.pop(0)
+    return runs
+
+
+def _dominant_run(runs):
+    """The run with the most letters: the style most of the line is in (the first one on a tie)."""
+    return max(runs, key=lambda r: len(r['text'].replace(' ', ''))) if runs else {}
 
 
 def extract_lines(pdf_path: str) -> dict:
@@ -141,9 +166,9 @@ def extract_lines(pdf_path: str) -> dict:
                     continue
                 first = spans[0]
                 text = ''.join(s['text'] for s in line['spans'])
-                name = first.get('font', '')
-                low = name.lower()
-                info = fonts.get(_clean(name), {'embedded': False, 'subset': False})   # names differ in spaces and hyphens between the two lists
+                runs = _line_runs(line['spans'], fonts)
+                dom = _dominant_run(runs)
+                name = dom['font']
                 dx, dy = line.get('dir', (1, 0))
                 reason = None
                 if page.rotation != 0:
@@ -158,12 +183,13 @@ def extract_lines(pdf_path: str) -> dict:
                     'origin': [float(v) for v in first['origin']],
                     'text': text,
                     'font': name,
-                    'size': float(first.get('size', 12)),
-                    'color': ink_hex(first.get('color', 0)),
-                    'bold': bool(first.get('flags', 0) & 16) or 'bold' in low,
-                    'italic': bool(first.get('flags', 0) & 2) or 'italic' in low or 'oblique' in low,
-                    'embedded': info['embedded'],
-                    'subset': info['subset'],
+                    'size': dom['size'],
+                    'color': dom['color'],
+                    'bold': dom['bold'],
+                    'italic': dom['italic'],
+                    'embedded': dom['embedded'],
+                    'subset': dom['subset'],
+                    'runs': runs,
                     'editable': reason is None,
                     'reason': reason,
                 })
@@ -317,8 +343,11 @@ def _measure(font, text, size):
 
 def fit_new_text(page, bbox: list, origin: list, new_text: str, font: FontChoice, size: float) -> Fit:
     """Does the new text fit on its row? Grow into free space, else shrink to at most 80%, else skip."""
+    return _fit_width(page, bbox, origin, _measure(font, new_text, size), size)
+
+
+def _fit_width(page, bbox, origin, width, size):
     room = _room_to_the_right(page, bbox, origin[0])
-    width = _measure(font, new_text, size)
     if width <= room:
         return Fit('fits', size, 1.0, None)
     scale = room / width if width > 0 else 1.0
@@ -341,6 +370,66 @@ def _report(edit_id, status, **over):
             'missing': [], 'scale': 1.0, 'reason': None, 'note': ''}
     base.update(over)
     return base
+
+
+def _same_style(e, line):
+    """True when the edit asks for the line's own style, so each part of the line may keep its own."""
+    return (bool(e.get('bold', line['bold'])) == line['bold'] and bool(e.get('italic', line['italic'])) == line['italic']
+            and abs(float(e.get('size') or line['size']) - line['size']) < 0.05
+            and str(e.get('color') or line['color']).lower() == line['color'].lower())
+
+
+def _per_letter_styles(line):
+    """(font, size, color, bold, italic, embedded, subset) for every letter of the line's text, whitespace collapsed like new text is."""
+    letters, last_space = [], True
+    for r in line['runs']:
+        style = (r['font'], r['size'], r['color'], r['bold'], r['italic'], r['embedded'], r['subset'])
+        for ch in r['text']:
+            if ch.isspace():
+                if not last_space:
+                    letters.append((' ', style))
+                last_space = True
+            else:
+                letters.append((ch, style))
+                last_space = False
+    if letters and letters[-1][0] == ' ':
+        letters.pop()
+    return letters
+
+
+def styled_runs(line, new_text):
+    """New text split into [(text, style)] so letters that were kept stay in their own style: the unchanged start and end
+    of the line keep theirs, and what was typed in between takes the style of the letter before it. A line with one style,
+    or text with nothing in common, is a single run in the line's own style."""
+    dominant = tuple(line[k] for k in ('font', 'size', 'color', 'bold', 'italic', 'embedded', 'subset'))
+    old = _per_letter_styles(line) if line.get('runs') else []
+    old_text = ''.join(c for c, _ in old)
+    if not old:
+        return [(new_text, dominant)]
+    if len({st for _, st in old}) == 1:
+        return [(new_text, old[0][1])]
+    p = 0
+    while p < min(len(old_text), len(new_text)) and old_text[p] == new_text[p]:
+        p += 1
+    s = 0
+    while s < min(len(old_text), len(new_text)) - p and old_text[len(old_text) - 1 - s] == new_text[len(new_text) - 1 - s]:
+        s += 1
+    if p + s == 0:
+        return [(new_text, dominant)]
+    middle = old[p - 1][1] if p else old[len(old_text) - s][1]
+    out = []
+    for i, ch in enumerate(new_text):
+        if i < p:
+            st = old[i][1]
+        elif i >= len(new_text) - s:
+            st = old[len(old_text) - (len(new_text) - i)][1]
+        else:
+            st = middle
+        if out and out[-1][1] == st:
+            out[-1] = (out[-1][0] + ch, st)
+        else:
+            out.append((ch, st))
+    return out
 
 
 def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: list) -> list:
@@ -366,39 +455,53 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
         pno = int(match.group(1))
         new_text = re.sub(r'\s+', ' ', str(e.get('newText') or '')).strip()
         if not new_text:
-            work.setdefault(pno, []).append((eid, line, None, None, None))
+            work.setdefault(pno, []).append((eid, line, None, None, 1.0))
             report.append(_report(eid, 'applied', removed=True, note='Line removed'))
             continue
         bold = bool(e.get('bold', line['bold']))
         italic = bool(e.get('italic', line['italic']))
         size = float(e.get('size') or line['size'])
-        choice = choose_font(doc, pno, line, new_text, bold, italic)
-        fit = fit_new_text(doc[pno], line['bbox'], line['origin'], new_text, choice, size)
+        if _same_style(e, line):
+            pieces = styled_runs(line, new_text)              # keep each part of the line in its own style
+        else:
+            pieces = [(new_text, (line['font'], size, e.get('color') or line['color'], bold, italic, line['embedded'], line['subset']))]
+        drawn = []
+        for text, (font, psize, color, pbold, pitalic, embedded, subset) in pieces:
+            part = dict(line, font=font, size=psize, bold=pbold, italic=pitalic, embedded=embedded, subset=subset)
+            choice = choose_font(doc, pno, part, text, pbold, pitalic)
+            drawn.append((text, choice, psize, color))
+        width = sum(_measure(c, t, sz) for t, c, sz, _ in drawn)
+        fit = _fit_width(doc[pno], line['bbox'], line['origin'], width, size)
+        main = max(drawn, key=lambda d: len(d[0]))[1]
+        missing = sorted({ch for _, c, _, _ in drawn for ch in c.missing})
         if fit.status == 'skipped':
-            report.append(_report(eid, 'skipped', reason=fit.reason, fontSource=choice.source, fontName=choice.name,
-                                  missing=choice.missing, note='The new text is too wide to fit; the line was left unchanged'))
+            report.append(_report(eid, 'skipped', reason=fit.reason, fontSource=main.source, fontName=main.name,
+                                  missing=missing, note='The new text is too wide to fit; the line was left unchanged'))
             continue
-        work.setdefault(pno, []).append((eid, line, new_text, choice, (fit.size, e.get('color') or line['color'])))
-        note = choice.note + ('' if fit.status == 'fits' else f'. Shrunk to {round(fit.scale * 100)}% to fit')
-        report.append(_report(eid, 'applied', fontSource=choice.source, fontName=choice.name,
-                              missing=choice.missing, scale=fit.scale, note=note))
+        work.setdefault(pno, []).append((eid, line, new_text, drawn, fit.scale))
+        notes = list(dict.fromkeys(c.note for _, c, _, _ in drawn))
+        note = '. '.join(notes) + ('' if fit.status == 'fits' else f'. Shrunk to {round(fit.scale * 100)}% to fit')
+        report.append(_report(eid, 'applied', fontSource=main.source, fontName=main.name,
+                              missing=missing, scale=fit.scale, note=note))
 
     for pno, items in work.items():
         page = doc[pno]
-        for _eid, line, _text, _choice, _style in items:
+        for _eid, line, _text, _drawn, _scale in items:
             x0, _y0, x1, _y1 = line['bbox']
             oy, size = line['origin'][1], line['size']
             # A thin band through the lower middle of the letters. Every old letter's box crosses it, but the lines above and
             # below, whose boxes overlap this one when text is set tightly (10 pt apart at 12 pt), do not.
             page.add_redact_annot(pymupdf.Rect(x0, oy - 0.26 * size, x1, oy - 0.14 * size), fill=False)     # no fill: the page keeps its own background
         page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE)
-        for k, (_eid, line, text, choice, style) in enumerate(items):
+        for k, (_eid, line, text, drawn, scale) in enumerate(items):
             if text is None:
                 continue
-            size, color = style
-            alias = f'ed{pno}x{k}'
-            page.insert_text(tuple(line['origin']), text, fontsize=size, color=_hex_rgb01(color),
-                             fontname=choice.builtin or alias, fontfile=choice.fontfile)
+            x = line['origin'][0]
+            for j, (piece, choice, psize, color) in enumerate(drawn):
+                shown = psize * scale if scale == 1.0 else int(psize * scale * 10) / 10.0      # same rounding down as the fit
+                page.insert_text((x, line['origin'][1]), piece, fontsize=shown, color=_hex_rgb01(color),
+                                 fontname=choice.builtin or f'ed{pno}x{k}r{j}', fontfile=choice.fontfile)
+                x += _measure(choice, piece, shown)
 
     by_page = {}
     for r in redactions:

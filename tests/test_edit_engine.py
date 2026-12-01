@@ -531,5 +531,72 @@ class FixPassTests(unittest.TestCase):
         self.assertEqual(os.listdir(folder), [])
 
 
+class MixedStyleTests(unittest.TestCase):
+    """A line like 'Label: text' has a bold start and a regular end. Editing it must not turn all of it bold."""
+    def mixed_line(self, p, i):
+        p.insert_text((72, 100), 'Structural Works (RCP):', fontsize=11, fontname='hebo', color=(0.8, 0, 0))
+        p.insert_text((72 + pymupdf.get_text_length('Structural Works (RCP):', 'hebo', 11), 100), ' 0% vs 100% plan; no progress recorded', fontsize=11, fontname='helv', color=(0, 0, 0))
+
+    def edited(self, new_text):
+        path = make_pdf(self.mixed_line)
+        line = edit_engine.extract_lines(path)['pages'][0]['lines'][0]
+        edit = {'id': line['id'], 'page': 0, 'newText': new_text, 'size': line['size'], 'color': line['color'],
+                'bold': line['bold'], 'italic': line['italic']}
+        out = os.path.join(tempfile.mkdtemp(), 'out.pdf')
+        report = edit_engine.apply_edit_job(path, out, [edit], [])
+        doc = pymupdf.open(out)
+        self.addCleanup(doc.close)
+        spans = [sp for b in doc[0].get_text('dict')['blocks'] for ln in b.get('lines', []) for sp in ln['spans'] if sp['text'].strip()]
+        return line, spans, report
+
+    def test_line_style_is_the_dominant_style_not_the_first_span(self):
+        path = make_pdf(self.mixed_line)
+        line = edit_engine.extract_lines(path)['pages'][0]['lines'][0]
+        self.assertEqual(len(line['runs']), 2)
+        self.assertTrue(line['runs'][0]['bold'])
+        self.assertFalse(line['bold'])                      # most letters are regular
+        self.assertEqual(line['color'], '#000000')
+
+    def test_the_bold_label_stays_bold_when_the_rest_is_edited(self):
+        line, spans, report = self.edited('Structural Works (RCP): 5% vs 100% plan; no progress recorded')
+        self.assertEqual(report[0]['status'], 'applied')
+        by_text = {sp['text']: sp for sp in spans}
+        label = next(sp for sp in spans if sp['text'].startswith('Structural'))
+        rest = next(sp for sp in spans if '5%' in sp['text'])
+        self.assertTrue(label['flags'] & 16 or 'bold' in label['font'].lower())
+        self.assertFalse(rest['flags'] & 16 or 'bold' in rest['font'].lower())
+        self.assertEqual(label['color'], 0xCC0000)
+        self.assertEqual(rest['color'], 0)
+
+    def test_editing_the_label_itself_keeps_it_bold(self):
+        _, spans, _ = self.edited('Structural Work (RCP): 0% vs 100% plan; no progress recorded')
+        label = next(sp for sp in spans if sp['text'].startswith('Structural'))
+        self.assertTrue(label['flags'] & 16 or 'bold' in label['font'].lower())
+
+    def test_asking_for_a_style_applies_it_to_the_whole_line(self):
+        path = make_pdf(self.mixed_line)
+        line = edit_engine.extract_lines(path)['pages'][0]['lines'][0]
+        edit = {'id': line['id'], 'page': 0, 'newText': 'All one style now', 'size': line['size'], 'color': '#0000ff',
+                'bold': False, 'italic': False}
+        out = os.path.join(tempfile.mkdtemp(), 'out.pdf')
+        edit_engine.apply_edit_job(path, out, [edit], [])
+        doc = pymupdf.open(out)
+        self.addCleanup(doc.close)
+        spans = [sp for b in doc[0].get_text('dict')['blocks'] for ln in b.get('lines', []) for sp in ln['spans'] if sp['text'].strip()]
+        self.assertEqual({sp['color'] for sp in spans}, {0x0000FF})
+
+
+class FontClassTests(unittest.TestCase):
+    def test_sans_serif_names_are_sans(self):
+        for name in ('Microsoft Sans Serif', 'MS Reference Sans Serif', 'LucidaSansSerif', 'FranklinGothic-Book'):
+            self.assertEqual(edit_engine._family_class(name), 'sans', name)
+            self.assertEqual(edit_engine.builtin_code(name, False, False), 'helv', name)
+
+    def test_real_serif_and_mono_names_are_unchanged(self):
+        self.assertEqual(edit_engine._family_class('TimesNewRomanPSMT'), 'serif')
+        self.assertEqual(edit_engine._family_class('Noto Serif'), 'serif')
+        self.assertEqual(edit_engine._family_class('Courier New'), 'mono')
+
+
 if __name__ == '__main__':
     unittest.main()
