@@ -642,3 +642,54 @@ class WidthMatchTests(unittest.TestCase):
         out = os.path.join(tempfile.mkdtemp(), 'out.pdf')
         edit_engine.apply_edit_job(path, out, [edit], [])
         self.assertAlmostEqual(self.line_width(out)[1], 18.0, places=1)
+
+
+class GlyphHeightTests(unittest.TestCase):
+    """Width alone is not enough: a stand-in font can have taller letters than the page font at the same width."""
+    LIBERATION = '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf'
+
+    def test_a_font_with_smaller_letters_gives_a_ratio_below_one(self):
+        with open(CARLITO, 'rb') as fh:
+            ratio = edit_engine._glyph_height_ratio(fh.read(), self.LIBERATION, '16 September 2024')
+        self.assertIsNotNone(ratio)
+        self.assertLess(ratio, 0.96)
+
+    def test_the_same_font_gives_one(self):
+        with open(self.LIBERATION, 'rb') as fh:
+            ratio = edit_engine._glyph_height_ratio(fh.read(), self.LIBERATION, '16 September 2024')
+        self.assertAlmostEqual(ratio, 1.0, places=3)
+
+    def test_unreadable_font_data_gives_none_not_a_crash(self):
+        self.assertIsNone(edit_engine._glyph_height_ratio(b'not a font', self.LIBERATION, 'abc'))
+
+    def test_shorter_page_letters_pull_the_size_below_the_width_match_alone(self):
+        def draw(p, i):
+            p.insert_text((72, 100), '16 September 2024', fontsize=18, fontfile=GlyphHeightTests.LIBERATION, fontname='lib')
+        path = make_pdf(draw, subset=True)           # same widths as the stand-in, so only the height ratio can move the size
+        line = edit_engine.extract_lines(path)['pages'][0]['lines'][0]
+        doc = pymupdf.open(path)
+        self.addCleanup(doc.close)
+        edit = {'id': line['id'], 'page': 0, 'newText': '26 September 2024', 'size': line['size'], 'color': line['color'],
+                'bold': line['bold'], 'italic': line['italic']}
+        original = edit_engine._glyph_height_ratio
+        try:
+            edit_engine._glyph_height_ratio = lambda *a: None          # width only
+            width_only = edit_engine._size_factor(doc, 0, line, edit, line['size'])
+            edit_engine._glyph_height_ratio = lambda *a: 0.90          # the page's letters are 10% shorter
+            with_height = edit_engine._size_factor(doc, 0, line, edit, line['size'])
+        finally:
+            edit_engine._glyph_height_ratio = original
+        self.assertAlmostEqual(width_only, 1.0, places=2)
+        self.assertLess(with_height, 0.96)
+        self.assertGreaterEqual(with_height, edit_engine.MIN_MATCH)
+
+
+class FitInExtractionTests(unittest.TestCase):
+    def test_every_line_reports_how_much_smaller_an_edit_is_drawn(self):
+        def draw(p, i):
+            p.insert_text((72, 100), '16 September 2024', fontsize=18, fontfile=WidthMatchTests.NARROW, fontname='narrow')
+            p.insert_text((72, 140), 'Plain Helvetica line', fontsize=12, fontname='helv')
+        lines = edit_engine.extract_lines(make_pdf(draw, subset=True))['pages'][0]['lines']
+        fits = {ln['text'].split()[0]: ln['fit'] for ln in lines}
+        self.assertLess(fits['16'], 0.95)
+        self.assertAlmostEqual(fits['Plain'], 1.0, places=2)

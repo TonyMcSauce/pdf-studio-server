@@ -177,7 +177,7 @@ def extract_lines(pdf_path: str) -> dict:
                     reason = 'vertical-text'
                 elif _is_right_to_left(text):
                     reason = 'right-to-left'
-                lines.append({
+                entry = {
                     'id': lid,
                     'bbox': [float(v) for v in line['bbox']],
                     'origin': [float(v) for v in first['origin']],
@@ -192,7 +192,14 @@ def extract_lines(pdf_path: str) -> dict:
                     'runs': runs,
                     'editable': reason is None,
                     'reason': reason,
-                })
+                }
+                entry['fit'] = 1.0            # how much smaller than 'size' an edit is drawn when a stand-in font is wider or taller
+                if reason is None:
+                    try:
+                        entry['fit'] = round(_size_factor(doc, pno, entry, {}, entry['size']), 3)
+                    except Exception:
+                        pass
+                lines.append(entry)
         pages.append({'pageIndex': pno, 'width': float(page.rect.width), 'height': float(page.rect.height),
                       'rotation': int(page.rotation), 'lines': lines})
     doc.close()
@@ -442,11 +449,62 @@ def _plan(doc, pno, line, pieces):
     return drawn
 
 
-def _width_factor(doc, pno, line, edit, size):
-    """How much smaller than the page's size a substitute font must be drawn to take the same room as the page font did.
-    A page font like Franklin Gothic Book is narrower than the Arial-width font that stands in for it, so at the same point
-    size the new text looks bigger. This measures the line's own words in the stand-in and compares them to the width the
-    page gave them. 1.0 when the stand-in is already as narrow (a metric match, or the page's own font)."""
+def _page_font_bytes(doc, page_no, font_name):
+    """The page's own font program (a subset is fine here: only its letter shapes are read), or None."""
+    wanted = _clean(font_name)
+    for item in doc[page_no].get_fonts(full=True):
+        if _clean(item[3]) != wanted:
+            continue
+        try:
+            _name, ext, _type, buf = doc.extract_font(item[0])
+        except Exception:
+            return None
+        return buf if buf and ext in ('ttf', 'otf') else None
+    return None
+
+
+def _glyph_height_ratio(page_font: bytes, substitute_path: str, text: str):
+    """How tall the page font's letters in `text` are compared with the same letters in the substitute (1.0 = same height).
+    Height is the whole letter extent, from the lowest descender to the tallest ascender, because that is what the eye reads as
+    the size of a line. Only letters and digits both fonts have are counted. None when either font cannot be read."""
+    try:
+        import io
+        from fontTools.pens.boundsPen import BoundsPen
+        from fontTools.ttLib import TTFont
+        page, sub = TTFont(io.BytesIO(page_font), lazy=True), TTFont(substitute_path, lazy=True)
+        page_cmap, sub_cmap = page.getBestCmap(), sub.getBestCmap()
+        page_set, sub_set = page.getGlyphSet(), sub.getGlyphSet()
+        page_upm, sub_upm = page['head'].unitsPerEm, sub['head'].unitsPerEm
+
+        def bounds(glyph_set, cmap, upm, ch):
+            name = cmap.get(ord(ch))
+            if name is None:
+                return None
+            pen = BoundsPen(glyph_set)
+            glyph_set[name].draw(pen)
+            return (pen.bounds[1] / upm, pen.bounds[3] / upm) if pen.bounds else None
+
+        tops_p, tops_s, bottoms_p, bottoms_s = [], [], [], []
+        for ch in set(text):
+            if not ch.isalnum():
+                continue
+            bp, bs = bounds(page_set, page_cmap, page_upm, ch), bounds(sub_set, sub_cmap, sub_upm, ch)
+            if bp and bs:
+                bottoms_p.append(bp[0]); tops_p.append(bp[1])
+                bottoms_s.append(bs[0]); tops_s.append(bs[1])
+        if not tops_p:
+            return None
+        extent_page, extent_sub = max(tops_p) - min(bottoms_p), max(tops_s) - min(bottoms_s)
+        return extent_page / extent_sub if extent_sub > 0 else None
+    except Exception:
+        return None
+
+
+def _size_factor(doc, pno, line, edit, size, font_name_on_page=None):
+    """How much smaller than the page's size a stand-in font must be drawn so the new text looks as big as the old.
+    A page font like Franklin Gothic Book is narrower than, and has shorter letters than, the Arial-sized font that stands in
+    for it, so at the same point size the edit looks bigger. This compares the line's own words in both fonts, by width (from the
+    line's box) and by letter height (from the page's font program) and follows the height, within a limit on squeezing. 1.0 when the stand-in is already as small (a metric match, or the page's own font)."""
     old_text = re.sub(r'\s+', ' ', line['text']).strip()
     box_width = line['bbox'][2] - line['bbox'][0]
     if not old_text or box_width <= 0:
@@ -462,8 +520,15 @@ def _width_factor(doc, pno, line, edit, size):
     measured = sum(_measure(c, t, sz) for t, c, sz, _ in drawn)
     if measured <= 0:
         return 1.0
-    ratio = box_width / measured
-    return 1.0 if ratio >= 0.99 else max(MIN_MATCH, ratio)
+    width_ratio = box_width / measured
+    height_ratio = None
+    page_font = _page_font_bytes(doc, pno, font_name_on_page or line['font']) if line.get('embedded') else None
+    stand_in = next((c.fontfile for _, c, _, _ in drawn if c.fontfile), None)
+    if page_font and stand_in:
+        height_ratio = _glyph_height_ratio(page_font, stand_in, old_text)
+    # Match the height the eye reads, but never squeeze the letters narrower than 92% of the width the page gave them.
+    factor = max(height_ratio, width_ratio * 0.92) if height_ratio else width_ratio
+    return 1.0 if factor >= 0.99 else max(MIN_MATCH, factor)
 
 
 def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: list) -> list:
@@ -500,7 +565,7 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
         else:
             pieces = [(new_text, (line['font'], size, e.get('color') or line['color'], bold, italic, line['embedded'], line['subset']))]
         drawn = _plan(doc, pno, line, pieces)
-        factor = _width_factor(doc, pno, line, e, size)
+        factor = _size_factor(doc, pno, line, e, size)
         if factor < 1.0:                                  # a wider substitute font: draw smaller so the line looks the same size
             drawn = [(t, c, psz * factor, col) for t, c, psz, col in drawn]
         width = sum(_measure(c, t, sz) for t, c, sz, _ in drawn)
