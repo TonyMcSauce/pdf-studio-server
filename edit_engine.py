@@ -319,6 +319,7 @@ class Fit(NamedTuple):
 PAGE_MARGIN = 18.0       # points kept free at the right page edge
 OBSTACLE_GAP = 2.0       # points kept free before the next text or picture
 MIN_SCALE = 0.8          # never shrink below 80% of the original size
+MIN_MATCH = 0.85         # a substitute font is never drawn smaller than 85% of the original size to match widths
 
 
 def _room_to_the_right(page, bbox, origin_x):
@@ -432,6 +433,39 @@ def styled_runs(line, new_text):
     return out
 
 
+def _plan(doc, pno, line, pieces):
+    """[(text, FontChoice, size, color)] for each piece of a line: the font each piece is drawn in."""
+    drawn = []
+    for text, (font, psize, color, pbold, pitalic, embedded, subset) in pieces:
+        part = dict(line, font=font, size=psize, bold=pbold, italic=pitalic, embedded=embedded, subset=subset)
+        drawn.append((text, choose_font(doc, pno, part, text, pbold, pitalic), psize, color))
+    return drawn
+
+
+def _width_factor(doc, pno, line, edit, size):
+    """How much smaller than the page's size a substitute font must be drawn to take the same room as the page font did.
+    A page font like Franklin Gothic Book is narrower than the Arial-width font that stands in for it, so at the same point
+    size the new text looks bigger. This measures the line's own words in the stand-in and compares them to the width the
+    page gave them. 1.0 when the stand-in is already as narrow (a metric match, or the page's own font)."""
+    old_text = re.sub(r'\s+', ' ', line['text']).strip()
+    box_width = line['bbox'][2] - line['bbox'][0]
+    if not old_text or box_width <= 0:
+        return 1.0
+    if _same_style(edit, line):
+        pieces = styled_runs(line, old_text)
+    else:
+        pieces = [(old_text, (line['font'], size, line['color'], bool(edit.get('bold', line['bold'])), bool(edit.get('italic', line['italic'])),
+                              line['embedded'], line['subset']))]
+    drawn = _plan(doc, pno, line, pieces)
+    if any(c.source == 'page' for _, c, _, _ in drawn):
+        return 1.0
+    measured = sum(_measure(c, t, sz) for t, c, sz, _ in drawn)
+    if measured <= 0:
+        return 1.0
+    ratio = box_width / measured
+    return 1.0 if ratio >= 0.99 else max(MIN_MATCH, ratio)
+
+
 def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: list) -> list:
     """Text edits first (old text removed from the page, new text drawn at the same baseline), then
     redactions with true removal. Returns one report entry per edit, plus one per redaction that failed.
@@ -465,11 +499,10 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
             pieces = styled_runs(line, new_text)              # keep each part of the line in its own style
         else:
             pieces = [(new_text, (line['font'], size, e.get('color') or line['color'], bold, italic, line['embedded'], line['subset']))]
-        drawn = []
-        for text, (font, psize, color, pbold, pitalic, embedded, subset) in pieces:
-            part = dict(line, font=font, size=psize, bold=pbold, italic=pitalic, embedded=embedded, subset=subset)
-            choice = choose_font(doc, pno, part, text, pbold, pitalic)
-            drawn.append((text, choice, psize, color))
+        drawn = _plan(doc, pno, line, pieces)
+        factor = _width_factor(doc, pno, line, e, size)
+        if factor < 1.0:                                  # a wider substitute font: draw smaller so the line looks the same size
+            drawn = [(t, c, psz * factor, col) for t, c, psz, col in drawn]
         width = sum(_measure(c, t, sz) for t, c, sz, _ in drawn)
         fit = _fit_width(doc[pno], line['bbox'], line['origin'], width, size)
         main = max(drawn, key=lambda d: len(d[0]))[1]
@@ -480,6 +513,8 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
             continue
         work.setdefault(pno, []).append((eid, line, new_text, drawn, fit.scale))
         notes = list(dict.fromkeys(c.note for _, c, _, _ in drawn))
+        if factor < 1.0:
+            notes.append(f'Sized to {round(factor * 100)}% so the line looks as big as the original')
         note = '. '.join(notes) + ('' if fit.status == 'fits' else f'. Shrunk to {round(fit.scale * 100)}% to fit')
         report.append(_report(eid, 'applied', fontSource=main.source, fontName=main.name,
                               missing=missing, scale=fit.scale, note=note))

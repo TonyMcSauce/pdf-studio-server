@@ -600,3 +600,45 @@ class FontClassTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class WidthMatchTests(unittest.TestCase):
+    """A substitute font that is wider than the page font made an edited line look bigger. The edited line must
+    come out about as wide as the original, so it looks the same size."""
+    NARROW = '/usr/share/fonts/truetype/liberation/LiberationSansNarrow-Regular.ttf'
+
+    def line_width(self, path):
+        doc = pymupdf.open(path)
+        self.addCleanup(doc.close)
+        spans = [sp for b in doc[0].get_text('dict')['blocks'] for ln in b.get('lines', []) for sp in ln['spans'] if sp['text'].strip()]
+        return sum(sp['bbox'][2] - sp['bbox'][0] for sp in spans), max(sp['size'] for sp in spans)
+
+    def edited(self, text, new_text):
+        def draw(p, i):
+            p.insert_text((72, 100), text, fontsize=18, fontfile=self.NARROW, fontname='narrow')
+        path = make_pdf(draw, subset=True)                      # a subset font: the page's own font cannot be reused
+        line = edit_engine.extract_lines(path)['pages'][0]['lines'][0]
+        edit = {'id': line['id'], 'page': 0, 'newText': new_text, 'size': line['size'], 'color': line['color'],
+                'bold': line['bold'], 'italic': line['italic']}
+        out = os.path.join(tempfile.mkdtemp(), 'out.pdf')
+        report = edit_engine.apply_edit_job(path, out, [edit], [])
+        return path, out, report
+
+    def test_edited_line_is_not_wider_than_the_original(self):
+        src, out, report = self.edited('16 September 2024', '26 September 2024')
+        self.assertEqual(report[0]['fontSource'], 'substitute')
+        before, size_before = self.line_width(src)
+        after, size_after = self.line_width(out)
+        self.assertLessEqual(size_after, size_before + 0.01)
+        self.assertLess(after, before * 1.06)
+
+    def test_a_metric_match_is_left_at_the_original_size(self):
+        def draw(p, i):
+            p.insert_text((72, 100), '16 September 2024', fontsize=18, fontname='helv')
+        path = make_pdf(draw)
+        line = edit_engine.extract_lines(path)['pages'][0]['lines'][0]
+        edit = {'id': line['id'], 'page': 0, 'newText': '26 September 2024', 'size': line['size'], 'color': line['color'],
+                'bold': line['bold'], 'italic': line['italic']}
+        out = os.path.join(tempfile.mkdtemp(), 'out.pdf')
+        edit_engine.apply_edit_job(path, out, [edit], [])
+        self.assertAlmostEqual(self.line_width(out)[1], 18.0, places=1)
