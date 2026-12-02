@@ -532,7 +532,7 @@ def _size_factor(doc, pno, line, edit, size, font_name_on_page=None):
 
 
 MAX_STROKE = 0.025        # the most a stand-in font is thickened, as a fraction of its size (about 0.28 pt at 11 pt)
-MIN_WEIGHT_GAP = 1.03     # only thicken when the old line carries at least 3% more ink than the new one would
+MIN_WEIGHT_GAP = 1.07     # only thicken a clear gap: the old line carries at least 7% more ink than the new one would
 
 
 def _ink(page, rect):
@@ -584,7 +584,7 @@ def _weight_boost(doc, pno, line, drawn):
         steps = 25
         for k in range(1, steps + 1):                     # fine steps: a hairline stroke adds ink quickly
             stroke = k * MAX_STROKE / steps
-            if candidate(stroke) >= old * 0.99:
+            if candidate(stroke) >= old * 0.97:        # aim a little under, so it never reads bolder than the original
                 return stroke
         return MAX_STROKE
     except Exception:
