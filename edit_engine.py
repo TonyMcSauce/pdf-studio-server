@@ -59,6 +59,24 @@ def _clean(name):
     return re.sub(r'[\s_\-]', '', _SUBSET_PREFIX.sub('', name or '')).lower()
 
 
+def _same_font(a, b):
+    """Two cleaned font names that mean the same font. The text extractor cuts long names at 24 characters
+    (FranklinGothic-BookItali for FranklinGothic-BookItalic), so a long enough prefix counts as a match."""
+    if a == b:
+        return True
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    return len(short) >= 20 and long_.startswith(short)
+
+
+def _font_info(fonts, name):
+    """The page-font table entry for a name from the text extractor, tolerating cut-off long names."""
+    key = _clean(name)
+    if key in fonts:
+        return fonts[key]
+    hits = [v for k, v in fonts.items() if _same_font(k, key)]
+    return hits[0] if len(hits) == 1 else {'embedded': False, 'subset': False}
+
+
 def _find_font_file(filename):
     for folder in FONT_DIRS:
         path = os.path.join(folder, filename)
@@ -130,7 +148,7 @@ def _line_runs(spans, fonts):
         name = sp.get('font', '')
         low = name.lower()
         flags = sp.get('flags', 0)
-        info = fonts.get(_clean(name), {'embedded': False, 'subset': False})      # names differ in spaces and hyphens between the two lists
+        info = _font_info(fonts, name)                                           # names differ in spaces, hyphens and length between the two lists
         runs.append({'text': text, 'font': name, 'size': float(sp.get('size', 12)), 'color': ink_hex(sp.get('color', 0)),
                      'bold': bool(flags & 16) or 'bold' in low, 'italic': bool(flags & 2) or 'italic' in low or 'oblique' in low,
                      'embedded': info['embedded'], 'subset': info['subset']})
@@ -234,7 +252,7 @@ def _page_font_file(doc, page_no, font_name, allow_subset=False):
     """Write the page's own font to a temp file when it is a usable full font (or, with allow_subset, a subset); else None."""
     wanted = _clean(font_name)
     for item in doc[page_no].get_fonts(full=True):
-        if _clean(item[3]) != wanted:
+        if not _same_font(_clean(item[3]), wanted):
             continue
         if _SUBSET_PREFIX.match(item[3]) and not allow_subset:
             return None
@@ -482,7 +500,7 @@ def _page_font_bytes(doc, page_no, font_name):
     """The page's own font program (a subset is fine here: only its letter shapes are read), or None."""
     wanted = _clean(font_name)
     for item in doc[page_no].get_fonts(full=True):
-        if _clean(item[3]) != wanted:
+        if not _same_font(_clean(item[3]), wanted):
             continue
         try:
             _name, ext, _type, buf = doc.extract_font(item[0])

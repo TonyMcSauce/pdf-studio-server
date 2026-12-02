@@ -801,3 +801,15 @@ class SubsetReuseTests(unittest.TestCase):
         doc = pymupdf.open(path)
         self.addCleanup(doc.close)
         self.assertEqual(edit_engine.choose_font(doc, 0, line, 'Hello', False, False).source, 'substitute')
+
+
+class LongFontNameTests(unittest.TestCase):
+    def test_a_name_cut_at_24_characters_still_finds_its_page_font(self):
+        self.assertTrue(edit_engine._same_font(edit_engine._clean('FranklinGothic-BookItali'),
+                                               edit_engine._clean('BCDFEE+FranklinGothic-BookItalic')))
+        self.assertFalse(edit_engine._same_font(edit_engine._clean('Arial'), edit_engine._clean('ArialNarrow')))   # short names must match exactly
+
+    def test_the_table_lookup_survives_a_cut_name(self):
+        table = {'franklingothicbookitalic': {'embedded': True, 'subset': True}, 'arial': {'embedded': False, 'subset': False}}
+        self.assertEqual(edit_engine._font_info(table, 'FranklinGothic-BookItali'), {'embedded': True, 'subset': True})
+        self.assertEqual(edit_engine._font_info(table, 'Unknown'), {'embedded': False, 'subset': False})
