@@ -196,7 +196,7 @@ def extract_lines(pdf_path: str) -> dict:
                 entry['fit'] = 1.0            # how much smaller than 'size' an edit is drawn when a stand-in font is wider or taller
                 if reason is None:
                     try:
-                        entry['fit'] = round(_size_factor(doc, pno, entry, {}, entry['size']), 3)
+                        entry['fit'] = round(_size_factor(doc, pno, entry, {}, entry['size'], reuse_subset=False), 3)
                     except Exception:
                         pass
                 lines.append(entry)
@@ -230,13 +230,13 @@ def _remove_quietly(path):
         pass
 
 
-def _page_font_file(doc, page_no, font_name):
-    """Write the page's own font to a temp file when it is a usable full font; else None."""
+def _page_font_file(doc, page_no, font_name, allow_subset=False):
+    """Write the page's own font to a temp file when it is a usable full font (or, with allow_subset, a subset); else None."""
     wanted = _clean(font_name)
     for item in doc[page_no].get_fonts(full=True):
         if _clean(item[3]) != wanted:
             continue
-        if _SUBSET_PREFIX.match(item[3]):
+        if _SUBSET_PREFIX.match(item[3]) and not allow_subset:
             return None
         try:
             _name, ext, _type, buf = doc.extract_font(item[0])
@@ -252,11 +252,32 @@ def _page_font_file(doc, page_no, font_name):
     return None
 
 
-def choose_font(doc, page_no: int, line: dict, new_text: str, bold: bool, italic: bool) -> FontChoice:
+def _lacking_in_subset(path, letters):
+    """Letters a subset font cannot draw. A subset keeps only the shapes the page used, so a letter counts as present only
+    when the font maps it to a glyph that has an outline. A font with no Unicode map lacks everything: it is not used."""
+    try:
+        from fontTools.ttLib import TTFont
+        tt = TTFont(path, lazy=True)
+        cmap = tt.getBestCmap() or {}
+        glyf = tt['glyf'] if 'glyf' in tt else None
+        if not cmap or glyf is None:
+            return list(letters)
+        lacking = []
+        for ch in letters:
+            name = cmap.get(ord(ch))
+            if name is None or name not in glyf or glyf[name].numberOfContours == 0:
+                lacking.append(ch)
+        return lacking
+    except Exception:
+        return list(letters)
+
+
+def choose_font(doc, page_no: int, line: dict, new_text: str, bold: bool, italic: bool, reuse_subset: bool = True) -> FontChoice:
     """One font for a whole edited line: the page's own full font, else its metric match, else a built-in."""
     import pymupdf
     letters = _letters(new_text)
     missing = []
+    gap = []                  # letters a subset lacks: the stand-in can still draw them, so they are not reported as missing
     style_changed = bool(bold) != bool(line.get('bold')) or bool(italic) != bool(line.get('italic'))
     styled = ' bold' if bold else ''
     styled += ' italic' if italic else ''
@@ -268,6 +289,14 @@ def choose_font(doc, page_no: int, line: dict, new_text: str, bold: bool, italic
             if not lacking:
                 return FontChoice('page', line.get('font', ''), path, None, [], 'Used the font from this page')
             missing = lacking
+
+    if reuse_subset and line.get('embedded') and line.get('subset') and not style_changed:
+        path = _page_font_file(doc, page_no, line.get('font', ''), allow_subset=True)
+        if path:
+            lacking = _lacking_in_subset(path, letters)
+            if not lacking:
+                return FontChoice('page', line.get('font', ''), path, None, [], 'Used the font from this page')
+            gap = lacking
 
     # Open fonts, best match first: the named metric match, then the open font for the font's class,
     # then DejaVu, which covers the most letters. The first one that has every letter wins.
@@ -293,8 +322,8 @@ def choose_font(doc, page_no: int, line: dict, new_text: str, bold: bool, italic
         shown = _SUBSET_PREFIX.sub('', line.get('font', '')) or 'the page font'
         if style_changed:
             note = f'Used {cand.display}{styled}, because the page font has no such variant'
-        elif missing:
-            note = f'Used {cand.display} because the page font does not include {len(missing)} of the letters'
+        elif missing or gap:
+            note = f'Used {cand.display} because the page font does not include {len(missing or gap)} of the letters'
         elif _clean(cand.display) in _clean(shown):
             note = f'Used {cand.display}'
         else:
@@ -440,12 +469,12 @@ def styled_runs(line, new_text):
     return out
 
 
-def _plan(doc, pno, line, pieces):
+def _plan(doc, pno, line, pieces, reuse_subset=True):
     """[(text, FontChoice, size, color)] for each piece of a line: the font each piece is drawn in."""
     drawn = []
     for text, (font, psize, color, pbold, pitalic, embedded, subset) in pieces:
         part = dict(line, font=font, size=psize, bold=pbold, italic=pitalic, embedded=embedded, subset=subset)
-        drawn.append((text, choose_font(doc, pno, part, text, pbold, pitalic), psize, color))
+        drawn.append((text, choose_font(doc, pno, part, text, pbold, pitalic, reuse_subset), psize, color))
     return drawn
 
 
@@ -500,7 +529,7 @@ def _glyph_height_ratio(page_font: bytes, substitute_path: str, text: str):
         return None
 
 
-def _size_factor(doc, pno, line, edit, size, font_name_on_page=None):
+def _size_factor(doc, pno, line, edit, size, font_name_on_page=None, reuse_subset=True):
     """How much smaller than the page's size a stand-in font must be drawn so the new text looks as big as the old.
     A page font like Franklin Gothic Book is narrower than, and has shorter letters than, the Arial-sized font that stands in
     for it, so at the same point size the edit looks bigger. This compares the line's own words in both fonts, by width (from the
@@ -514,7 +543,7 @@ def _size_factor(doc, pno, line, edit, size, font_name_on_page=None):
     else:
         pieces = [(old_text, (line['font'], size, line['color'], bool(edit.get('bold', line['bold'])), bool(edit.get('italic', line['italic'])),
                               line['embedded'], line['subset']))]
-    drawn = _plan(doc, pno, line, pieces)
+    drawn = _plan(doc, pno, line, pieces, reuse_subset)
     if any(c.source == 'page' for _, c, _, _ in drawn):
         return 1.0
     measured = sum(_measure(c, t, sz) for t, c, sz, _ in drawn)

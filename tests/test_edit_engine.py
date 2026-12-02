@@ -734,3 +734,70 @@ class WeightMatchTests(unittest.TestCase):
         self.assertIn('Thickened', report[0]['note'])
         stream = pymupdf.open(out)[0].read_contents()
         self.assertIn(b'2 Tr', stream)
+
+
+def make_subset_font(text, name='ABCDEE+TestSans'):
+    """A real subset of DejaVu Sans that keeps its Unicode map, like the subsets Word and Office write into PDFs."""
+    from fontTools import subset
+    from fontTools.ttLib import TTFont
+    font = TTFont(DEJAVU)
+    opts = subset.Options()
+    opts.notdef_outline = True
+    opts.name_IDs = ['*']
+    sub = subset.Subsetter(opts)
+    sub.populate(text=text)
+    sub.subset(font)
+    for rec in font['name'].names:
+        if rec.nameID in (1, 4, 6, 16):
+            rec.string = name
+        elif rec.nameID in (2, 17):
+            rec.string = ''
+    path = os.path.join(tempfile.mkdtemp(), 'sub.ttf')
+    font.save(path)
+    return path
+
+
+class SubsetReuseTests(unittest.TestCase):
+    def setUp(self):
+        self.font = make_subset_font('Hello World')
+        self.path = make_pdf(lambda p, i: p.insert_text((72, 100), 'Hello World', fontsize=14, fontname='sub', fontfile=self.font))
+        self.line = edit_engine.extract_lines(self.path)['pages'][0]['lines'][0]
+
+    def run_edit(self, text):
+        out = os.path.join(tempfile.mkdtemp(), 'out.pdf')
+        edit = {'id': self.line['id'], 'page': 0, 'newText': text, 'size': self.line['size'], 'color': self.line['color'],
+                'bold': self.line['bold'], 'italic': self.line['italic']}
+        report = edit_engine.apply_edit_job(self.path, out, [edit], [])
+        doc = pymupdf.open(out)
+        self.addCleanup(doc.close)
+        return doc, report[0]
+
+    def test_the_line_is_a_subset(self):
+        self.assertTrue(self.line['subset'])
+
+    def test_letters_the_subset_has_are_drawn_in_the_page_font(self):
+        doc, rep = self.run_edit('World Hello')
+        self.assertEqual((rep['status'], rep['fontSource']), ('applied', 'page'))
+        self.assertEqual(rep['scale'], 1.0)
+        self.assertNotIn('Sized', rep['note'])
+        self.assertEqual(doc[0].get_text().strip(), 'World Hello')
+
+    def test_a_letter_the_subset_lacks_falls_back_to_a_stand_in_without_reporting_it_missing(self):
+        doc, rep = self.run_edit('Hello Zebra')
+        self.assertEqual(rep['fontSource'], 'substitute')
+        self.assertEqual(rep['missing'], [])
+        self.assertEqual(doc[0].get_text().strip(), 'Hello Zebra')
+
+    def test_the_editor_preview_factor_ignores_the_subset(self):
+        # extraction must not report 1.0 just because the subset could draw the old words: the browser previews in Arial
+        doc = pymupdf.open(self.path)
+        self.addCleanup(doc.close)
+        self.assertEqual(edit_engine._size_factor(doc, 0, self.line, {}, self.line['size']), 1.0)
+        self.assertEqual(edit_engine._size_factor(doc, 0, self.line, {}, self.line['size'], reuse_subset=False), self.line['fit'])
+
+    def test_a_subset_without_a_unicode_map_is_not_used(self):
+        path = make_pdf(lambda p, i: p.insert_text((72, 100), 'Hello World', fontsize=14, fontname='dj', fontfile=DEJAVU), subset=True)
+        line = edit_engine.extract_lines(path)['pages'][0]['lines'][0]
+        doc = pymupdf.open(path)
+        self.addCleanup(doc.close)
+        self.assertEqual(edit_engine.choose_font(doc, 0, line, 'Hello', False, False).source, 'substitute')
