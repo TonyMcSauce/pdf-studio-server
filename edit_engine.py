@@ -531,6 +531,66 @@ def _size_factor(doc, pno, line, edit, size, font_name_on_page=None):
     return 1.0 if factor >= 0.99 else max(MIN_MATCH, factor)
 
 
+MAX_STROKE = 0.025        # the most a stand-in font is thickened, as a fraction of its size (about 0.28 pt at 11 pt)
+MIN_WEIGHT_GAP = 1.03     # only thicken when the old line carries at least 3% more ink than the new one would
+
+
+def _ink(page, rect):
+    """Dark ink in a clip of a page, as area in square points, against the clip's own background. Colour independent."""
+    import numpy as np
+    import pymupdf
+    pm = page.get_pixmap(dpi=300, clip=rect, colorspace=pymupdf.csGRAY)
+    a = np.frombuffer(pm.samples, np.uint8).reshape(pm.h, pm.w).astype(float)
+    if a.size == 0:
+        return 0.0
+    bg = max(np.percentile(a, 95), 1.0)
+    return float(np.clip(bg - a, 0, None).sum() / bg) / (300 / 72) ** 2
+
+
+def _weight_boost(doc, pno, line, drawn):
+    """Stroke width, as a fraction of the font size, that makes the stand-in font carry as much ink as the old line did.
+    Stand-ins often have thinner strokes than the page's font, so an edited line looks lighter. This renders the old words
+    from the page, and again in the stand-in at several stroke widths, and takes the smallest that matches. 0 when the
+    weights already agree, when the page's own font is used, or when anything cannot be measured."""
+    try:
+        import pymupdf
+        old_text = re.sub(r'\s+', ' ', line['text']).strip()
+        if not old_text or any(c.source == 'page' for _, c, _, _ in drawn):
+            return 0.0
+        size = line['size']
+        main = max(drawn, key=lambda d: len(d[0]))
+        choice, psize = main[1], main[2]
+        ox, oy = line['origin']
+        x0, _y0, x1, _y1 = line['bbox']
+        old = _ink(doc[pno], pymupdf.Rect(x0 + 0.5, oy - 0.75 * size, x1 - 0.5, oy + 0.2 * size))
+        if old <= 0:
+            return 0.0
+        width = _measure(choice, old_text, psize)
+
+        def candidate(stroke):
+            scratch = pymupdf.open()
+            pg = scratch.new_page(width=width + 40, height=size * 3)
+            kw = {'fontname': choice.builtin or 'wt', 'fontfile': choice.fontfile}
+            if stroke > 0:
+                kw.update(render_mode=2, border_width=stroke, fill=_hex_rgb01(main[3]))
+            pg.insert_text((20, size * 2), old_text, fontsize=psize, color=_hex_rgb01(main[3]), **kw)
+            ink = _ink(pg, pymupdf.Rect(20.5, size * 2 - 0.75 * psize, 20 + width - 0.5, size * 2 + 0.2 * psize))
+            scratch.close()
+            return ink
+
+        base = candidate(0)
+        if base <= 0 or old / base < MIN_WEIGHT_GAP:
+            return 0.0
+        steps = 25
+        for k in range(1, steps + 1):                     # fine steps: a hairline stroke adds ink quickly
+            stroke = k * MAX_STROKE / steps
+            if candidate(stroke) >= old * 0.99:
+                return stroke
+        return MAX_STROKE
+    except Exception:
+        return 0.0
+
+
 def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: list) -> list:
     """Text edits first (old text removed from the page, new text drawn at the same baseline), then
     redactions with true removal. Returns one report entry per edit, plus one per redaction that failed.
@@ -554,7 +614,7 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
         pno = int(match.group(1))
         new_text = re.sub(r'\s+', ' ', str(e.get('newText') or '')).strip()
         if not new_text:
-            work.setdefault(pno, []).append((eid, line, None, None, 1.0))
+            work.setdefault(pno, []).append((eid, line, None, None, 1.0, 0.0))
             report.append(_report(eid, 'applied', removed=True, note='Line removed'))
             continue
         bold = bool(e.get('bold', line['bold']))
@@ -568,6 +628,7 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
         factor = _size_factor(doc, pno, line, e, size)
         if factor < 1.0:                                  # a wider substitute font: draw smaller so the line looks the same size
             drawn = [(t, c, psz * factor, col) for t, c, psz, col in drawn]
+        stroke = _weight_boost(doc, pno, line, drawn)     # measured on the page as it is now, before the old text is removed
         width = sum(_measure(c, t, sz) for t, c, sz, _ in drawn)
         fit = _fit_width(doc[pno], line['bbox'], line['origin'], width, size)
         main = max(drawn, key=lambda d: len(d[0]))[1]
@@ -576,31 +637,34 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
             report.append(_report(eid, 'skipped', reason=fit.reason, fontSource=main.source, fontName=main.name,
                                   missing=missing, note='The new text is too wide to fit; the line was left unchanged'))
             continue
-        work.setdefault(pno, []).append((eid, line, new_text, drawn, fit.scale))
+        work.setdefault(pno, []).append((eid, line, new_text, drawn, fit.scale, stroke))
         notes = list(dict.fromkeys(c.note for _, c, _, _ in drawn))
         if factor < 1.0:
             notes.append(f'Sized to {round(factor * 100)}% so the line looks as big as the original')
+        if stroke > 0:
+            notes.append('Thickened slightly so it is as bold as the original')
         note = '. '.join(notes) + ('' if fit.status == 'fits' else f'. Shrunk to {round(fit.scale * 100)}% to fit')
         report.append(_report(eid, 'applied', fontSource=main.source, fontName=main.name,
                               missing=missing, scale=fit.scale, note=note))
 
     for pno, items in work.items():
         page = doc[pno]
-        for _eid, line, _text, _drawn, _scale in items:
+        for _eid, line, _text, _drawn, _scale, _stroke in items:
             x0, _y0, x1, _y1 = line['bbox']
             oy, size = line['origin'][1], line['size']
             # A thin band through the lower middle of the letters. Every old letter's box crosses it, but the lines above and
             # below, whose boxes overlap this one when text is set tightly (10 pt apart at 12 pt), do not.
             page.add_redact_annot(pymupdf.Rect(x0, oy - 0.26 * size, x1, oy - 0.14 * size), fill=False)     # no fill: the page keeps its own background
         page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE)
-        for k, (_eid, line, text, drawn, scale) in enumerate(items):
+        for k, (_eid, line, text, drawn, scale, stroke) in enumerate(items):
             if text is None:
                 continue
             x = line['origin'][0]
             for j, (piece, choice, psize, color) in enumerate(drawn):
                 shown = psize * scale if scale == 1.0 else int(psize * scale * 10) / 10.0      # same rounding down as the fit
+                extra = {'render_mode': 2, 'border_width': stroke, 'fill': _hex_rgb01(color)} if stroke > 0 else {}
                 page.insert_text((x, line['origin'][1]), piece, fontsize=shown, color=_hex_rgb01(color),
-                                 fontname=choice.builtin or f'ed{pno}x{k}r{j}', fontfile=choice.fontfile)
+                                 fontname=choice.builtin or f'ed{pno}x{k}r{j}', fontfile=choice.fontfile, **extra)
                 x += _measure(choice, piece, shown)
 
     by_page = {}
