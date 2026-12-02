@@ -693,3 +693,44 @@ class FitInExtractionTests(unittest.TestCase):
         fits = {ln['text'].split()[0]: ln['fit'] for ln in lines}
         self.assertLess(fits['16'], 0.95)
         self.assertAlmostEqual(fits['Plain'], 1.0, places=2)
+
+
+class WeightMatchTests(unittest.TestCase):
+    REG = '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf'
+    BOLD = '/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf'
+
+    def stroke_for(self, page_font):
+        import pymupdf
+        def draw(p, i):
+            p.insert_text((72, 100), 'Weight matching sample line', fontsize=14, fontfile=page_font, fontname='pf')
+        path = make_pdf(draw, subset=False)
+        line = edit_engine.extract_lines(path)['pages'][0]['lines'][0]
+        choice = edit_engine.FontChoice('substitute', 'Liberation Sans', self.REG, None, [], '')
+        drawn = [(line['text'], choice, line['size'], line['color'])]
+        doc = pymupdf.open(path)
+        return edit_engine._weight_boost(doc, 0, line, drawn)
+
+    def test_a_heavier_original_gets_a_stroke(self):
+        s = self.stroke_for(self.BOLD)
+        self.assertGreater(s, 0.0)
+        self.assertLessEqual(s, edit_engine.MAX_STROKE)
+
+    def test_matching_weight_gets_no_stroke(self):
+        self.assertEqual(self.stroke_for(self.REG), 0.0)
+
+    def test_a_measured_stroke_is_drawn_and_reported(self):
+        import pymupdf
+        from unittest import mock
+        def draw(p, i):
+            p.insert_text((72, 100), 'Weight matching sample line', fontsize=14, fontname='helv')
+        path = make_pdf(draw, subset=False)
+        line = edit_engine.extract_lines(path)['pages'][0]['lines'][0]
+        out = os.path.join(tempfile.mkdtemp(), 'out.pdf')
+        edit = {'id': line['id'], 'page': 0, 'newText': 'Weight matching sample', 'size': line['size'], 'color': line['color'],
+                'bold': line['bold'], 'italic': line['italic']}
+        with mock.patch.object(edit_engine, '_weight_boost', return_value=0.02):
+            report = edit_engine.apply_edit_job(path, out, [edit], [])
+        self.assertEqual(report[0]['status'], 'applied')
+        self.assertIn('Thickened', report[0]['note'])
+        stream = pymupdf.open(out)[0].read_contents()
+        self.assertIn(b'2 Tr', stream)
