@@ -11,6 +11,41 @@ import edit_engine  # noqa: E402
 
 CARLITO = '/usr/share/fonts/truetype/crosextra/Carlito-Regular.ttf'
 DEJAVU = '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'
+LIBERATION_NARROW = '/usr/share/fonts/truetype/liberation/LiberationSansNarrow-Regular.ttf'
+LIBERATION_SANS = '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf'
+_narrow_cache = []
+
+
+def narrow_font():
+    """A narrow sans font file, for pages whose font is narrower than any substitute.
+    Liberation 1.x (Debian 12, the server image) ships Liberation Sans Narrow; Liberation 2.x
+    (Debian 13 and later) dropped it. Without it, build one: Liberation Sans squeezed to 82%
+    width, under its own name, so these tests do not depend on which font package is installed."""
+    if os.path.exists(LIBERATION_NARROW):
+        return LIBERATION_NARROW
+    if _narrow_cache:
+        return _narrow_cache[0]
+    from fontTools.ttLib import TTFont
+    k = 0.82
+    font = TTFont(LIBERATION_SANS)
+    glyf = font['glyf']
+    for name in font.getGlyphOrder():
+        g = glyf[name]
+        if g.isComposite():
+            for c in g.components:
+                c.x = round(c.x * k)
+        elif g.numberOfContours > 0:
+            g.coordinates.scale((k, 1))
+            g.coordinates.toInt()
+        g.recalcBounds(glyf)
+    font['hmtx'].metrics = {n: (round(w * k), round(lsb * k)) for n, (w, lsb) in font['hmtx'].metrics.items()}
+    for rec in font['name'].names:
+        if rec.nameID in (1, 3, 4, 6, 16):
+            rec.string = 'TestSansNarrow' if rec.nameID == 6 else 'Test Sans Narrow'
+    path = os.path.join(tempfile.mkdtemp(), 'TestSansNarrow.ttf')
+    font.save(path)
+    _narrow_cache.append(path)
+    return path
 
 
 def make_pdf(draw, pages=1, width=612, height=792, subset=False):
@@ -605,7 +640,6 @@ if __name__ == '__main__':
 class WidthMatchTests(unittest.TestCase):
     """A substitute font that is wider than the page font made an edited line look bigger. The edited line must
     come out about as wide as the original, so it looks the same size."""
-    NARROW = '/usr/share/fonts/truetype/liberation/LiberationSansNarrow-Regular.ttf'
 
     def line_width(self, path):
         doc = pymupdf.open(path)
@@ -615,7 +649,7 @@ class WidthMatchTests(unittest.TestCase):
 
     def edited(self, text, new_text):
         def draw(p, i):
-            p.insert_text((72, 100), text, fontsize=18, fontfile=self.NARROW, fontname='narrow')
+            p.insert_text((72, 100), text, fontsize=18, fontfile=narrow_font(), fontname='narrow')
         path = make_pdf(draw, subset=True)                      # a subset font: the page's own font cannot be reused
         line = edit_engine.extract_lines(path)['pages'][0]['lines'][0]
         edit = {'id': line['id'], 'page': 0, 'newText': new_text, 'size': line['size'], 'color': line['color'],
@@ -687,7 +721,7 @@ class GlyphHeightTests(unittest.TestCase):
 class FitInExtractionTests(unittest.TestCase):
     def test_every_line_reports_how_much_smaller_an_edit_is_drawn(self):
         def draw(p, i):
-            p.insert_text((72, 100), '16 September 2024', fontsize=18, fontfile=WidthMatchTests.NARROW, fontname='narrow')
+            p.insert_text((72, 100), '16 September 2024', fontsize=18, fontfile=narrow_font(), fontname='narrow')
             p.insert_text((72, 140), 'Plain Helvetica line', fontsize=12, fontname='helv')
         lines = edit_engine.extract_lines(make_pdf(draw, subset=True))['pages'][0]['lines']
         fits = {ln['text'].split()[0]: ln['fit'] for ln in lines}
