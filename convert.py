@@ -54,6 +54,8 @@ def explain_failure(input_pdf, mode):
 
 def to_word(input_pdf, output_docx):
     from pdf2docx import Converter
+    import faster_word
+    faster_word.apply()
 
     cv = Converter(input_pdf)
     try:
