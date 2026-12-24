@@ -16,6 +16,7 @@ Usage:
 Passwords come through stdin, never as arguments, which anyone on the machine could read in the process list.
 """
 import sys
+import contextlib
 import io
 import os
 import json
@@ -117,6 +118,24 @@ def to_word(input_pdf, output_docx):
     print(f"OK: {output_docx}")
 
 
+@contextlib.contextmanager
+def _seen_pages(source):
+    """The same PDF opened with PyMuPDF, which can tell what is in sight. None when it cannot be opened."""
+    import pymupdf
+    try:
+        doc = pymupdf.open(source) if isinstance(source, str) else pymupdf.open(stream=source.getvalue(), filetype='pdf')
+        if doc.needs_pass:
+            doc.close()
+            doc = None
+    except Exception:
+        doc = None
+    try:
+        yield doc
+    finally:
+        if doc:
+            doc.close()
+
+
 def to_excel(input_pdf, output_xlsx):
     # Use pdfplumber to extract tables, write to xlsx with openpyxl
     import pdfplumber
@@ -124,6 +143,7 @@ def to_excel(input_pdf, output_xlsx):
     import pymupdf
     from openpyxl.styles import Alignment
     from openpyxl.utils import get_column_letter
+    from in_sight import show_only_visible
     from tidy_excel import tables_of
     source = input_pdf
     try:
@@ -134,8 +154,13 @@ def to_excel(input_pdf, output_xlsx):
         print(f"[upright] pages left as they are ({err})", file=sys.stderr)
     wb = openpyxl.Workbook()
     wb.remove(wb.active)  # remove default sheet
-    with pdfplumber.open(source) as pdf:
+    with pdfplumber.open(source) as pdf, _seen_pages(source) as seen:
         for i, page in enumerate(pdf.pages):
+            try:
+                if seen:
+                    page = show_only_visible(page, seen[i])
+            except Exception as err:
+                print(f"[excel] page {i+1} may include hidden text ({err})", file=sys.stderr)
             try:
                 tables = tables_of(page)
             except Exception as err:                          # a plainer sheet is better than none
