@@ -16,6 +16,7 @@ Usage:
 Passwords come through stdin, never as arguments, which anyone on the machine could read in the process list.
 """
 import sys
+import io
 import os
 import json
 import re
@@ -52,6 +53,51 @@ def explain_failure(input_pdf, mode):
         return UNREADABLE if not doc.is_pdf or doc.page_count == 0 else None
 
 
+# How far to turn a page, clockwise, so that text running this way (as seen on screen) reads normally
+UPRIGHT_TURN = {(0, 1): 270, (0, -1): 90, (-1, 0): 180}
+
+
+def _letters_by_direction(page):
+    """How many letters run each way on the page as it is shown: (1, 0) normal, (0, 1) down, (0, -1) up, (-1, 0) upside down.
+    Slanted text and true vertical writing (Japanese, for example) count under None."""
+    import pymupdf
+    m = page.rotation_matrix
+    turn = pymupdf.Matrix(m.a, m.b, m.c, m.d, 0, 0)
+    found = {}
+    for block in page.get_text('dict', flags=0)['blocks']:
+        for line in block.get('lines', ()):
+            shown = pymupdf.Point(*line['dir']) * turn
+            way = (round(shown.x), round(shown.y))
+            if line.get('wmode') or abs(shown.x - way[0]) + abs(shown.y - way[1]) > 0.01:
+                way = None
+            count = sum(len(''.join(span['text'].split())) for span in line['spans'])
+            found[way] = found.get(way, 0) + count
+    return found
+
+
+def turn_upright(doc, keeps_upward=False):
+    """Turn each page whose text mostly runs sideways or upside down, because the converters lose or scramble such text.
+    keeps_upward: the converter also reads text that runs up the page, so a page is left alone when turning it would lose more
+    letters than it saves. Returns how many pages were turned."""
+    turned = 0
+    for page in doc:
+        try:
+            found = _letters_by_direction(page)
+            way = max(UPRIGHT_TURN, key=lambda w: found.get(w, 0))
+            if found.get(way, 0) * 2 <= sum(found.values()):
+                continue
+            if keeps_upward:
+                rises_after = {(0, 1): (1, 0), (0, -1): (-1, 0), (-1, 0): (0, 1)}[way]       # what will run up the page once turned
+                now = found.get((1, 0), 0) + found.get((0, -1), 0)
+                if found[way] + found.get(rises_after, 0) < now:
+                    continue
+            page.set_rotation((page.rotation + UPRIGHT_TURN[way]) % 360)
+            turned += 1
+        except Exception as err:
+            print(f"[upright] page {page.number + 1}: left as it is ({err})", file=sys.stderr)
+    return turned
+
+
 def to_word(input_pdf, output_docx):
     from pdf2docx import Converter
     import faster_word
@@ -59,6 +105,8 @@ def to_word(input_pdf, output_docx):
 
     cv = Converter(input_pdf)
     try:
+        if not cv.fitz_doc.needs_pass:
+            turn_upright(cv.fitz_doc, keeps_upward=True)
         # start=0, end=None converts every page.
         # multi_processing=True speeds up longer documents on multi-core hosts.
         cv.convert(output_docx, start=0, end=None)
@@ -71,9 +119,17 @@ def to_excel(input_pdf, output_xlsx):
     # Use pdfplumber to extract tables, write to xlsx with openpyxl
     import pdfplumber
     import openpyxl
+    import pymupdf
+    source = input_pdf
+    try:
+        with pymupdf.open(input_pdf) as doc:
+            if doc.is_pdf and not doc.needs_pass and turn_upright(doc):
+                source = io.BytesIO(doc.tobytes())
+    except Exception as err:                                  # pdfplumber may still manage with the file as it is
+        print(f"[upright] pages left as they are ({err})", file=sys.stderr)
     wb = openpyxl.Workbook()
     wb.remove(wb.active)  # remove default sheet
-    with pdfplumber.open(input_pdf) as pdf:
+    with pdfplumber.open(source) as pdf:
         for i, page in enumerate(pdf.pages):
             tables = page.extract_tables()
             ws = wb.create_sheet(title=f"Page {i+1}")
@@ -578,6 +634,8 @@ def to_pptx(input_pdf, output_pptx):
         raise UserMessage(UNREADABLE)
     if doc.page_count > MAX_PAGES:
         raise UserMessage(f"This PDF has {doc.page_count} pages. Please split it into parts of {MAX_PAGES} pages or fewer, then convert each part.")
+
+    turn_upright(doc)
 
     # A deck has one slide size: the first page's, kept inside what PowerPoint accepts.
     # Pages of other sizes are scaled to fit and centered.
