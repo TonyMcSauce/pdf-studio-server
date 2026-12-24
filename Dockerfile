@@ -24,6 +24,6 @@ WORKDIR /app
 COPY package.json .
 RUN npm install --production
 COPY server.js friendly-error.js limits.js .
-COPY convert.py edit_engine.py faster_word.py .
+COPY convert.py edit_engine.py faster_word.py tidy_excel.py tidy_word.py .
 EXPOSE 3000
 CMD ["node", "server.js"]
