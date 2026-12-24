@@ -9,6 +9,7 @@ import atexit
 import functools
 import os
 import re
+import sys
 import tempfile
 import unicodedata
 from typing import NamedTuple, Optional
@@ -165,8 +166,10 @@ def _dominant_run(runs):
 
 
 def extract_lines(pdf_path: str) -> dict:
-    """Every text line of every page, with what the workspace needs to edit it. Blank lines are skipped."""
+    """Every text line of every page, with what the workspace needs to edit it. Blank lines are skipped. A page with a ruled
+    table also has its cells, and in 'inCells' the lines those cells take the place of."""
     import pymupdf
+    import table_cells
     doc = pymupdf.open(pdf_path)
     pages = []
     for pno in range(len(doc)):
@@ -219,8 +222,13 @@ def extract_lines(pdf_path: str) -> dict:
                     except Exception:
                         pass
                 lines.append(entry)
+        cells, taken = [], []
+        try:
+            cells, taken = table_cells.cells_of(page, pno, lines, lambda spans: _line_runs(spans, fonts))
+        except Exception as err:                                  # the lines alone still let people edit
+            print(f'[cells] page {pno + 1} has lines only ({err})', file=sys.stderr)
         pages.append({'pageIndex': pno, 'width': float(page.rect.width), 'height': float(page.rect.height),
-                      'rotation': int(page.rotation), 'lines': lines})
+                      'rotation': int(page.rotation), 'lines': lines, 'cells': cells, 'inCells': taken})
     doc.close()
     return {'pages': pages}
 
@@ -674,21 +682,84 @@ def _weight_boost(doc, pno, line, drawn):
         return 0.0
 
 
+_PLAIN = {b'00a0': b'0020', b'2010': b'002d', b'00ad': b'002d', b'2011': b'002d'}
+_SINGLE = re.compile(rb'^((<[0-9a-f]+>) (?:\2 )?<)(00a0|2010|00ad|2011)>', re.I | re.M)
+
+
+def _plain_letters(doc):
+    """Fonts often draw a hyphen and a blank with the same shape as their typographic cousins, and MuPDF then notes the cousin.
+    Make the text we drew read back as what was typed, so searching and copying find it."""
+    done = set()
+    for page in doc:
+        for xref, *_ , name, _encoding in (f[:6] for f in page.get_fonts()):
+            if xref in done or not re.match(r'^(ed\d+x\d+r\d+|ec\d+x\d+)$', name or ''):
+                continue
+            done.add(xref)
+            kind, value = doc.xref_get_key(xref, 'ToUnicode')
+            if kind != 'xref':
+                continue
+            note = int(value.split()[0])
+            old = doc.xref_stream(note)
+            new = _SINGLE.sub(lambda m: m.group(1) + _PLAIN[m.group(3).lower()] + b'>', old)
+            if new != old:
+                doc.update_stream(note, new)
+
+
+def _plan_cell(doc, pno, cells, cell, e, new_text):
+    """How a table cell's new text is drawn: (report entry, [(x, baseline, words, font, size, color, stroke)] or None)."""
+    import table_cells
+    like = cells[cell['like']] if cell['empty'] else cell            # an empty cell is measured against the text it takes after
+    top = like['bases'][0]
+    line = dict(like, text=like['row_text'], bbox=[like['row_left'], top - like['size'], like['row_right'], top + .25 * like['size']],
+                origin=[like['row_left'], top], runs=[])
+    bold, italic = bool(e.get('bold', cell['bold'])), bool(e.get('italic', cell['italic']))
+    size, color = float(e.get('size') or cell['size']), e.get('color') or cell['color']
+    drawn = _plan(doc, pno, line, [(new_text, (cell['font'], size, color, bold, italic, cell['embedded'], cell['subset']))])
+    choice = drawn[0][1]
+    factor = _size_factor(doc, pno, line, e, size)
+    size *= min(1.0, factor)
+    stroke = _weight_boost(doc, pno, line, [(new_text, choice, size, color)])
+    spot = table_cells.lay_out(cell, new_text, size, lambda text, shown: _measure(choice, text, shown))
+    if spot is None:
+        return _report(cell['id'], 'skipped', reason='too-wide', fontSource=choice.source, fontName=choice.name, missing=choice.missing,
+                       note='The new text is too long for this cell; the cell was left unchanged'), None
+    scale, rows = spot
+    note = choice.note + ('' if scale == 1 else f'. Shrunk to {round(scale * 100)}% to fit the cell')
+    return (_report(cell['id'], 'applied', fontSource=choice.source, fontName=choice.name, missing=choice.missing, scale=scale, note=note),
+            [(x, y, words, choice, size * scale, color, stroke) for x, y, words in rows])
+
+
 def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: list) -> list:
     """Text edits first (old text removed from the page, new text drawn at the same baseline), then
     redactions with true removal. Returns one report entry per edit, plus one per redaction that failed.
     The server trusts its own extraction: a line is found by its id, so a client cannot aim at other
     coordinates than the ones the server reported."""
     import pymupdf
-    lines = {}
+    import table_cells
+    lines, cells = {}, {}
     for pg in extract_lines(input_pdf)['pages']:
         for ln in pg['lines']:
             lines[ln['id']] = ln
+        for cell in pg['cells']:
+            cells[cell['id']] = cell
     doc = pymupdf.open(input_pdf)
     report = []
     work = {}                                            # page number -> planned edits
+    cell_work = {}                                       # page number -> planned cells
     for n, e in enumerate(edits):
         eid = e.get('id', f'edit{n}')
+        cell_match = re.match(r'^p(\d+)c\d+$', str(eid))
+        if cell_match:
+            cell, pno = cells.get(eid), int(cell_match.group(1))
+            if not cell or pno != e.get('page') or not cell['editable']:
+                report.append(_report(eid, 'skipped', reason='unsupported', note='This cell cannot be edited'))
+                continue
+            new_text = re.sub(r'\s+', ' ', str(e.get('newText') or '')).strip()
+            entry, rows = _plan_cell(doc, pno, cells, cell, e, new_text) if new_text else (_report(eid, 'applied', removed=True, note='Cell cleared'), [])
+            report.append(entry)
+            if rows is not None:
+                cell_work.setdefault(pno, []).append((cell, rows))
+            continue
         line = lines.get(eid)
         match = re.match(r'^p(\d+)l\d+$', str(eid))
         if not line or not match or int(match.group(1)) != e.get('page') or not line['editable']:
@@ -730,8 +801,21 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
         report.append(_report(eid, 'applied', fontSource=main.source, fontName=main.name,
                               missing=missing, scale=fit.scale, note=note))
 
-    for pno, items in work.items():
-        page = doc[pno]
+    for pno in sorted({*work, *cell_work}):
+        page, items, in_cells = doc[pno], work.get(pno, []), cell_work.get(pno, [])
+        full = [cell for cell, _rows in in_cells if not cell['empty']]
+        bands = []
+        while full:
+            bands, hurt = table_cells.bands(page, full)
+            beside = [cells[f'p{pno}c{n}'] for n in sorted(hurt)]
+            again = [(cell, _plan_cell(doc, pno, cells, cell, {}, cell['text'])[1]) for cell in beside if cell['editable']]
+            again = [(cell, rows) for cell, rows in again if rows]
+            if not again:
+                break
+            in_cells += again                             # each round adds cells, so this ends
+            full += [cell for cell, _rows in again]
+        for band in bands:
+            page.add_redact_annot(pymupdf.Rect(*band), fill=False)
         for _eid, line, _text, _drawn, _scale, _stroke in items:
             x0, _y0, x1, _y1 = line['bbox']
             oy, size = line['origin'][1], line['size']
@@ -750,6 +834,12 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
                                  fontname=choice.builtin or f'ed{pno}x{k}r{j}', fontfile=choice.fontfile, **extra)
                 x += _measure(choice, piece, shown)
 
+        for k, (_cell, rows) in enumerate(in_cells):
+            for x, y, words, choice, psize, color, stroke in rows:
+                extra = {'render_mode': 2, 'border_width': stroke, 'fill': _hex_rgb01(color)} if stroke > 0 else {}
+                page.insert_text((x, y), words, fontsize=psize, color=_hex_rgb01(color), fontname=choice.builtin or f'ec{pno}x{k}',
+                                 fontfile=choice.fontfile, **extra)
+
     by_page = {}
     for r in redactions:
         pno = r.get('page')
@@ -765,6 +855,10 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
             page.add_redact_annot(box, fill=_hex_rgb01(r.get('color', '#000000')))
         page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS, graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED)
 
+    try:
+        _plain_letters(doc)
+    except Exception as err:                              # only searching and copying would notice
+        print(f'[edit] hyphens left as the font notes them ({err})', file=sys.stderr)
     doc.save(output_pdf, garbage=3, deflate=True)
     doc.close()
     return report

@@ -111,7 +111,7 @@ def finish_words(blocks, page):
             chars.append(c)
             x0, y0, x1, y1 = c['bbox']
             for hidden in rest.get(_at(c), ()):                             # takes no room, so it stays in the cell of its word
-                chars.append({**hidden, 'bbox': (x1 - SLIVER, y0, x1, y1), 'origin': c['origin']})
+                chars.append({**hidden, 'real': hidden['bbox'], 'bbox': (x1 - SLIVER, y0, x1, y1), 'origin': c['origin']})
         span['chars'] = chars
     return blocks
 
