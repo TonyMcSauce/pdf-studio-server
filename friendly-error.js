@@ -23,7 +23,7 @@ const ACTIONS = {
 function friendlyError(stderr, err, mode) {
   const [action, doing] = ACTIONS[mode] || ['finish this file', 'This file'];
   if (err && (err.killed || err.signal === 'SIGTERM')) {
-    return `${doing} took too long. Please try a smaller file or fewer pages.`;
+    return `${doing} took too long, so we stopped. The server may be busy. Please try again in a minute.`;
   }
   if (err && err.signal === 'SIGKILL') {                             // the system stops a job that runs out of memory
     return 'This file was too much for the server to handle. Please try a smaller file or fewer pages.';

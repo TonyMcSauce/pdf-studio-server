@@ -847,3 +847,43 @@ class LongFontNameTests(unittest.TestCase):
         table = {'franklingothicbookitalic': {'embedded': True, 'subset': True}, 'arial': {'embedded': False, 'subset': False}}
         self.assertEqual(edit_engine._font_info(table, 'FranklinGothic-BookItali'), {'embedded': True, 'subset': True})
         self.assertEqual(edit_engine._font_info(table, 'Unknown'), {'embedded': False, 'subset': False})
+
+
+class DenseTables(unittest.TestCase):
+    """A four page table has about a thousand short lines. Each font must be opened once, not once for every line."""
+
+    FONT = '/usr/share/fonts/truetype/crosextra/Carlito-Regular.ttf'
+
+    def _table(self, folder, subset):
+        import pymupdf
+        doc = pymupdf.open()
+        for _ in range(4):
+            page = doc.new_page(width=842, height=595)
+            for row in range(40):
+                for col in range(6):
+                    page.insert_text((40 + col * 130, 40 + row * 13), f'R{row}C{col} Boilermaking 2026', fontname='cal', fontfile=self.FONT, fontsize=8)
+        if subset:
+            doc.subset_fonts()
+        path = os.path.join(folder, f'table{int(subset)}.pdf')
+        doc.save(path, garbage=3, deflate=True)
+        return path
+
+    def test_fonts_are_opened_once_however_many_lines_there_are(self):
+        import tempfile
+        from unittest import mock
+        import pymupdf
+        from fontTools import ttLib
+        if not os.path.exists(self.FONT):
+            self.skipTest('Carlito is not installed')
+        with tempfile.TemporaryDirectory() as folder:
+            for subset in (True, False):
+                with self.subTest(subset=subset):
+                    path = self._table(folder, subset)
+                    for name in ('_open_font', '_letter_shapes', '_font_on_disk'):          # start from nothing remembered
+                        if hasattr(edit_engine, name):
+                            getattr(edit_engine, name).cache_clear()
+                    with mock.patch.object(ttLib, 'TTFont', wraps=ttLib.TTFont) as shapes, mock.patch.object(pymupdf, 'Font', wraps=pymupdf.Font) as fonts:
+                        pages = edit_engine.extract_lines(path)['pages']
+                    self.assertEqual(sum(len(p['lines']) for p in pages), 960)
+                    self.assertTrue(all(line['editable'] for p in pages for line in p['lines']))
+                    self.assertLess(shapes.call_count + fonts.call_count, 10)
