@@ -122,6 +122,9 @@ def to_excel(input_pdf, output_xlsx):
     import pdfplumber
     import openpyxl
     import pymupdf
+    from openpyxl.styles import Alignment
+    from openpyxl.utils import get_column_letter
+    from tidy_excel import tables_of
     source = input_pdf
     try:
         with pymupdf.open(input_pdf) as doc:
@@ -133,13 +136,27 @@ def to_excel(input_pdf, output_xlsx):
     wb.remove(wb.active)  # remove default sheet
     with pdfplumber.open(source) as pdf:
         for i, page in enumerate(pdf.pages):
-            tables = page.extract_tables()
+            try:
+                tables = tables_of(page)
+            except Exception as err:                          # a plainer sheet is better than none
+                print(f"[excel] page {i+1} read the plain way ({err})", file=sys.stderr)
+                tables = [([], [[cell or '' for cell in row] for row in table]) for table in page.extract_tables()]
             ws = wb.create_sheet(title=f"Page {i+1}")
             if tables:
-                for table in tables:
-                    for row in table:
-                        ws.append([cell or '' for cell in row])
-                    ws.append([])  # blank row between tables
+                at = 0
+                for widths, rows in tables:
+                    for row in rows:
+                        at += 1
+                        for k, text in enumerate(row, 1):
+                            if text:
+                                cell = ws.cell(at, k, xml_safe(text))
+                                cell.data_type = 's'          # text such as "=5" stays text
+                                if '\n' in text:
+                                    cell.alignment = Alignment(wrap_text=True, vertical='top')
+                    at += 1                                   # blank row between tables
+                    for k, width in enumerate(widths, 1):     # columns as wide as on the page, about 5.5 points a character
+                        column = ws.column_dimensions[get_column_letter(k)]
+                        column.width = max(column.width if column.customWidth else 0, min(80, max(9, width / 5.5 + 1)))
             else:
                 # No tables — extract raw text into column A
                 text = page.extract_text() or ''
