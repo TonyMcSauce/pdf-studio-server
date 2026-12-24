@@ -6,6 +6,7 @@ text edits and then redactions with true content removal. No I/O beyond the
 paths it is given.
 """
 import atexit
+import functools
 import os
 import re
 import tempfile
@@ -237,6 +238,14 @@ def _letters(text):
     return sorted({ch for ch in text if not ch.isspace()})
 
 
+# A table is hundreds of short lines in the same one or two fonts, and opening a font is the slow part of looking at a line.
+# So each font is opened once and remembered. Every job runs in its own process, so nothing here outlives the job.
+@functools.lru_cache(maxsize=32)
+def _open_font(path_or_code, is_file=True):
+    import pymupdf
+    return pymupdf.Font(fontfile=path_or_code) if is_file else pymupdf.Font(path_or_code)
+
+
 def _lacking(font, letters):
     return [ch for ch in letters if not font.has_glyph(ord(ch))]
 
@@ -248,6 +257,24 @@ def _remove_quietly(path):
         pass
 
 
+def _font_program(doc, xref):
+    """(extension, font program) of a font in the document. Read once per font: its bytes never change during a job."""
+    seen = doc.__dict__.setdefault('_font_programs', {})
+    if xref not in seen:
+        _name, ext, _type, buf = doc.extract_font(xref)
+        seen[xref] = (ext, buf)
+    return seen[xref]
+
+
+@functools.lru_cache(maxsize=32)
+def _font_on_disk(buf, ext):
+    handle = tempfile.NamedTemporaryFile(suffix='.' + ext, delete=False)
+    handle.write(buf)
+    handle.close()
+    atexit.register(_remove_quietly, handle.name)             # the server keeps running for days, so no file may outlive its request
+    return handle.name
+
+
 def _page_font_file(doc, page_no, font_name, allow_subset=False):
     """Write the page's own font to a temp file when it is a usable full font (or, with allow_subset, a subset); else None."""
     wanted = _clean(font_name)
@@ -257,16 +284,12 @@ def _page_font_file(doc, page_no, font_name, allow_subset=False):
         if _SUBSET_PREFIX.match(item[3]) and not allow_subset:
             return None
         try:
-            _name, ext, _type, buf = doc.extract_font(item[0])
+            ext, buf = _font_program(doc, item[0])
         except Exception:
             return None
         if not buf or ext not in ('ttf', 'otf'):
             return None
-        handle = tempfile.NamedTemporaryFile(suffix='.' + ext, delete=False)
-        handle.write(buf)
-        handle.close()
-        atexit.register(_remove_quietly, handle.name)         # the server keeps running for days, so no file may outlive its request
-        return handle.name
+        return _font_on_disk(buf, ext)
     return None
 
 
@@ -303,7 +326,7 @@ def choose_font(doc, page_no: int, line: dict, new_text: str, bold: bool, italic
     if line.get('embedded') and not line.get('subset') and not style_changed:
         path = _page_font_file(doc, page_no, line.get('font', ''))
         if path:
-            lacking = _lacking(pymupdf.Font(fontfile=path), letters)
+            lacking = _lacking(_open_font(path), letters)
             if not lacking:
                 return FontChoice('page', line.get('font', ''), path, None, [], 'Used the font from this page')
             missing = lacking
@@ -328,7 +351,7 @@ def choose_font(doc, page_no: int, line: dict, new_text: str, bold: bool, italic
             candidates.append(cand)
     best = None
     for cand in candidates:
-        lacking = _lacking(pymupdf.Font(fontfile=cand.path), letters)
+        lacking = _lacking(_open_font(cand.path), letters)
         if not lacking:
             best = (cand, lacking)
             break
@@ -352,7 +375,7 @@ def choose_font(doc, page_no: int, line: dict, new_text: str, bold: bool, italic
 
     # No font files on this machine at all: the built-in fonts, which only draw Latin-1 letters
     code = builtin_code(line.get('font', ''), bool(bold), bool(italic))
-    lacking = [ch for ch in letters if ord(ch) > 255 or not pymupdf.Font(code).has_glyph(ord(ch))]
+    lacking = [ch for ch in letters if ord(ch) > 255 or not _open_font(code, False).has_glyph(ord(ch))]
     gone = sorted(set(missing) | set(lacking))
     names = {'helv': 'Helvetica', 'hebo': 'Helvetica', 'heit': 'Helvetica', 'hebi': 'Helvetica',
              'tiro': 'Times', 'tibo': 'Times', 'tiit': 'Times', 'tibi': 'Times',
@@ -391,8 +414,7 @@ def _room_to_the_right(page, bbox, origin_x):
 
 
 def _measure(font, text, size):
-    import pymupdf
-    f = pymupdf.Font(fontfile=font.fontfile) if font.fontfile else pymupdf.Font(font.builtin)
+    f = _open_font(font.fontfile) if font.fontfile else _open_font(font.builtin, False)
     return f.text_length(text, fontsize=size)
 
 
@@ -503,11 +525,43 @@ def _page_font_bytes(doc, page_no, font_name):
         if not _same_font(_clean(item[3]), wanted):
             continue
         try:
-            _name, ext, _type, buf = doc.extract_font(item[0])
+            ext, buf = _font_program(doc, item[0])
         except Exception:
             return None
         return buf if buf and ext in ('ttf', 'otf') else None
     return None
+
+
+class _LetterShapes:
+    """How far each letter of one font reaches below and above the line, as a fraction of the font size."""
+
+    def __init__(self, source):
+        from fontTools.ttLib import TTFont
+        font = TTFont(source, lazy=True)
+        self.cmap, self.glyphs, self.upm = font.getBestCmap(), font.getGlyphSet(), font['head'].unitsPerEm
+        self.known = {}
+
+    def reach(self, ch):
+        if ch not in self.known:
+            from fontTools.pens.boundsPen import BoundsPen
+            name = self.cmap.get(ord(ch))
+            bounds = None
+            if name is not None:
+                pen = BoundsPen(self.glyphs)
+                self.glyphs[name].draw(pen)
+                bounds = pen.bounds
+            self.known[ch] = (bounds[1] / self.upm, bounds[3] / self.upm) if bounds else None
+        return self.known[ch]
+
+
+@functools.lru_cache(maxsize=32)
+def _letter_shapes(font):
+    """The shapes in a font file (a path) or font program (bytes), or None when it cannot be read."""
+    try:
+        import io
+        return _LetterShapes(io.BytesIO(font) if isinstance(font, bytes) else font)
+    except Exception:
+        return None
 
 
 def _glyph_height_ratio(page_font: bytes, substitute_path: str, text: str):
@@ -515,33 +569,15 @@ def _glyph_height_ratio(page_font: bytes, substitute_path: str, text: str):
     Height is the whole letter extent, from the lowest descender to the tallest ascender, because that is what the eye reads as
     the size of a line. Only letters and digits both fonts have are counted. None when either font cannot be read."""
     try:
-        import io
-        from fontTools.pens.boundsPen import BoundsPen
-        from fontTools.ttLib import TTFont
-        page, sub = TTFont(io.BytesIO(page_font), lazy=True), TTFont(substitute_path, lazy=True)
-        page_cmap, sub_cmap = page.getBestCmap(), sub.getBestCmap()
-        page_set, sub_set = page.getGlyphSet(), sub.getGlyphSet()
-        page_upm, sub_upm = page['head'].unitsPerEm, sub['head'].unitsPerEm
-
-        def bounds(glyph_set, cmap, upm, ch):
-            name = cmap.get(ord(ch))
-            if name is None:
-                return None
-            pen = BoundsPen(glyph_set)
-            glyph_set[name].draw(pen)
-            return (pen.bounds[1] / upm, pen.bounds[3] / upm) if pen.bounds else None
-
-        tops_p, tops_s, bottoms_p, bottoms_s = [], [], [], []
-        for ch in set(text):
-            if not ch.isalnum():
-                continue
-            bp, bs = bounds(page_set, page_cmap, page_upm, ch), bounds(sub_set, sub_cmap, sub_upm, ch)
-            if bp and bs:
-                bottoms_p.append(bp[0]); tops_p.append(bp[1])
-                bottoms_s.append(bs[0]); tops_s.append(bs[1])
-        if not tops_p:
+        page, sub = _letter_shapes(page_font), _letter_shapes(substitute_path)
+        if not page or not sub:
             return None
-        extent_page, extent_sub = max(tops_p) - min(bottoms_p), max(tops_s) - min(bottoms_s)
+        pairs = [(page.reach(ch), sub.reach(ch)) for ch in set(text) if ch.isalnum()]
+        pairs = [(p, q) for p, q in pairs if p and q]
+        if not pairs:
+            return None
+        extent_page = max(p[1] for p, _ in pairs) - min(p[0] for p, _ in pairs)
+        extent_sub = max(q[1] for _, q in pairs) - min(q[0] for _, q in pairs)
         return extent_page / extent_sub if extent_sub > 0 else None
     except Exception:
         return None
