@@ -5,19 +5,51 @@ Usage:
   python3 convert.py word            input.pdf output.docx
   python3 convert.py excel           input.pdf output.xlsx
   python3 convert.py pptx            input.pdf output.pptx
-  python3 convert.py encrypt         input.pdf output.pdf user_pwd [owner_pwd]
-  python3 convert.py decrypt         input.pdf output.pdf current_pwd
+  python3 convert.py encrypt         input.pdf output.pdf   (stdin: {"user": "...", "owner": "..."}; owner may be left out)
+  python3 convert.py decrypt         input.pdf output.pdf   (stdin: {"password": "..."})
   python3 convert.py extract-text    input.pdf output.json
   python3 convert.py apply-text-edits input.pdf output.pdf edits.json
   python3 convert.py redact          input.pdf output.pdf redactions.json
   python3 convert.py edit-lines      input.pdf output.json
   python3 convert.py edit-apply      input.pdf output.pdf job.json   (job.json: {"edits": [...], "redactions": [...]}; the report goes to output.pdf.report.json)
+
+Passwords come through stdin, never as arguments, which anyone on the machine could read in the process list.
 """
 import sys
 import os
 import json
 import re
 import math
+
+
+FOR_PEOPLE = 'PDFSTUDIO_MESSAGE: '      # friendly-error.js passes on only the lines that start with this
+
+
+class UserMessage(Exception):
+    """A message written for the person using the app. Any other exception is technical: it goes to the server log only."""
+
+
+UNREADABLE = "This file could not be read as a PDF. It may be damaged, so please try another copy."
+LOCKED = {
+    'encrypt': "This PDF already has a password. Unlock it first, then add a new one.",
+    'redact': "This PDF is locked. Unlock it first, then redact it.",
+    **dict.fromkeys(('extract-text', 'apply-text-edits', 'edit-lines', 'edit-apply'), "This PDF is locked. Unlock it first, then edit it."),
+}
+LOCKED_DEFAULT = "This PDF is locked. Unlock it first, then convert it."
+
+
+def explain_failure(input_pdf, mode):
+    """After a job failed: the message for a file that is locked or damaged, or None when the file looks fine."""
+    import pymupdf
+    pymupdf.TOOLS.mupdf_display_errors(False)
+    try:
+        doc = pymupdf.open(input_pdf, filetype='pdf')
+    except Exception:
+        return UNREADABLE
+    with doc:
+        if doc.needs_pass:
+            return None if mode == 'decrypt' else LOCKED.get(mode, LOCKED_DEFAULT)
+        return UNREADABLE if not doc.is_pdf or doc.page_count == 0 else None
 
 
 def to_word(input_pdf, output_docx):
@@ -77,8 +109,7 @@ def decrypt_pdf(input_pdf, output_pdf, current_pwd):
             # Saving without an `encryption=` argument strips protection entirely.
             pdf.save(output_pdf)
     except pikepdf.PasswordError:
-        print("Error: Incorrect password.", file=sys.stderr)
-        sys.exit(1)
+        raise UserMessage("Incorrect password.")
     print(f"OK: {output_pdf}")
 
 
@@ -538,13 +569,13 @@ def to_pptx(input_pdf, output_pptx):
     try:
         doc = pymupdf.open(input_pdf)
     except Exception:
-        raise Exception("This file could not be read as a PDF.")
+        raise UserMessage(UNREADABLE)
     if doc.needs_pass:
-        raise Exception("This PDF is locked. Unlock it first, then convert it.")
+        raise UserMessage(LOCKED_DEFAULT)
     if not doc.is_pdf or doc.page_count == 0:                # PyMuPDF also opens images and other formats
-        raise Exception("This file could not be read as a PDF.")
+        raise UserMessage(UNREADABLE)
     if doc.page_count > MAX_PAGES:
-        raise Exception(f"This PDF has {doc.page_count} pages. Please split it into parts of {MAX_PAGES} pages or fewer, then convert each part.")
+        raise UserMessage(f"This PDF has {doc.page_count} pages. Please split it into parts of {MAX_PAGES} pages or fewer, then convert each part.")
 
     # A deck has one slide size: the first page's, kept inside what PowerPoint accepts.
     # Pages of other sizes are scaled to fit and centered.
@@ -589,12 +620,10 @@ if __name__ == '__main__':
         elif mode == 'pptx':
             to_pptx(inp, out)
         elif mode == 'encrypt':
-            u = sys.argv[4] if len(sys.argv) > 4 else ''
-            o = sys.argv[5] if len(sys.argv) > 5 else u
-            encrypt_pdf(inp, out, u, o)
+            secrets = json.load(sys.stdin.buffer)
+            encrypt_pdf(inp, out, secrets['user'], secrets.get('owner', secrets['user']))
         elif mode == 'decrypt':
-            pwd = sys.argv[4] if len(sys.argv) > 4 else ''
-            decrypt_pdf(inp, out, pwd)
+            decrypt_pdf(inp, out, json.load(sys.stdin.buffer)['password'])
         elif mode == 'extract-text':
             extract_text_spans(inp, out)
         elif mode == 'apply-text-edits':
@@ -619,6 +648,16 @@ if __name__ == '__main__':
         else:
             print(f"Unknown mode: {mode}", file=sys.stderr)
             sys.exit(1)
-    except Exception as e:
-        print(f"Error: {e}", file=sys.stderr)
+    except UserMessage as message:
+        print(f"{FOR_PEOPLE}{message}", file=sys.stderr)
+        sys.exit(1)
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        try:
+            message = explain_failure(inp, mode)
+        except Exception:
+            message = None
+        if message:
+            print(f"{FOR_PEOPLE}{message}", file=sys.stderr)
         sys.exit(1)

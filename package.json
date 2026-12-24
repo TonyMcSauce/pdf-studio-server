@@ -5,7 +5,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test tests/friendly-error.test.js tests/edit-routes.test.js tests/cancel.test.js && python3 -m unittest discover -s tests"
+    "test": "node --test tests/friendly-error.test.js tests/edit-routes.test.js tests/cancel.test.js tests/safe-errors.test.js && python3 -m unittest discover -s tests"
   },
   "dependencies": {
     "express": "^4.18.2",

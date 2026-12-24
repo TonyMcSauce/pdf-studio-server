@@ -66,4 +66,4 @@ This server is licensed under the GNU Affero General Public License v3.0 (see `L
 npm test
 ```
 
-This runs the Node tests for the error messages and the Python tests for the conversions. The Python tests need `pymupdf`, `python-pptx` and `pikepdf` installed with pip.
+This runs the Node tests for the routes and error messages and the Python tests for the conversions. The Python tests need `pymupdf`, `python-pptx` and `pikepdf` installed with pip.
