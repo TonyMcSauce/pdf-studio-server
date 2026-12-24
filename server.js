@@ -3,6 +3,7 @@ const express     = require('express');
 const multer      = require('multer');
 const { execFile } = require('child_process');
 const { friendlyError, logFailure } = require('./friendly-error');
+const { createLimiter } = require('./limits');
 const fs          = require('fs');
 const path        = require('path');
 const os          = require('os');
@@ -68,36 +69,8 @@ function checkApiKey(req, res, next) {
 }
 
 // ── RATE LIMITING ────────────────────────────────────────────────────────
-// Basic in-memory sliding-window limiter, per client IP. Honest caveats:
-// state lives in process memory, so it resets on every deploy/restart, and
-// won't be shared across multiple server instances if this ever scales
-// beyond one. For a single free-tier Render instance this is a real and
-// useful backstop against one bad actor burning your compute quota — just
-// not a substitute for a proper limiter (e.g. Redis-backed) at real scale.
-const RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minute
-const RATE_LIMIT_MAX       = 20;        // max requests per window per IP
-const hits = new Map(); // ip -> [timestamps]
-
-function rateLimit(req, res, next) {
-  const ip  = req.headers['x-forwarded-for']?.split(',')[0].trim() || req.socket.remoteAddress || 'unknown';
-  const now = Date.now();
-  const arr = (hits.get(ip) || []).filter(t => now - t < RATE_LIMIT_WINDOW_MS);
-  arr.push(now);
-  hits.set(ip, arr);
-
-  if (arr.length > RATE_LIMIT_MAX) {
-    return res.status(429).json({ ok: false, error: 'That was a lot of requests in a short time. Please wait a minute, then try again.' });
-  }
-  next();
-}
-
-setInterval(() => {
-  const now = Date.now();
-  for (const [ip, arr] of hits) {
-    const fresh = arr.filter(t => now - t < RATE_LIMIT_WINDOW_MS);
-    if (fresh.length) hits.set(ip, fresh); else hits.delete(ip);
-  }
-}, RATE_LIMIT_WINDOW_MS).unref();
+// Runs before the file is received, so a refused request costs almost nothing. See limits.js.
+const rateLimit = createLimiter();
 
 // ── Helpers ───────────────────────────────────────────────────────────────
 function cleanup(dir) {

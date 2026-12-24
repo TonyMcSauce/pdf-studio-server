@@ -44,6 +44,10 @@ The workspace asks `/edit-pdf/lines` for the editable lines, then sends the file
 - **Not editable.** Lines on pages with a rotation, vertical lines and right to left lines come back with `editable: false` and a `reason`.
 - **Report.** `/edit-pdf/apply` replies with `report`, one entry per edit: `status` (`applied` or `skipped`), `fontSource` (`page`, `substitute` or `builtin`), `fontName`, `missing` letters, `scale`, `reason` and a short `note`.
 
+## Limits
+
+Each visitor can start 20 requests a minute and run 3 at once. Everyone together can start 90 a minute and run 6 at once, whatever address a request claims to come from. Past that the answer is a 429 with a plain message and `retry: true`. The numbers live in `limits.js`. On a bigger server, raise the totals with `LIMIT_PER_MINUTE` and `LIMIT_AT_ONCE`.
+
 ## Deploy on Render
 
 The service is built from the `Dockerfile` on the `main` branch. It installs Node, Python and the Python tools the conversions use (pdf2docx, openpyxl, python-pptx, pikepdf and PyMuPDF). Create a Web Service on Render from this repository using the Docker runtime. The first deploy takes a few minutes.

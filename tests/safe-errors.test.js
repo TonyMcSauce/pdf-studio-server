@@ -15,7 +15,7 @@ const servers = [];
 
 async function startServer(port, env = {}) {
   const s = { base: `http://127.0.0.1:${port}`, log: '' };
-  s.proc = spawn('node', [path.join(__dirname, '..', 'server.js')], { env: { ...process.env, API_KEY: '', ...env, PORT: String(port) }, stdio: ['ignore', 'pipe', 'pipe'] });
+  s.proc = spawn('node', [path.join(__dirname, '..', 'server.js')], { env: { ...process.env, API_KEY: '', LIMIT_PER_MINUTE: '1000', ...env, PORT: String(port) }, stdio: ['ignore', 'pipe', 'pipe'] });
   servers.push(s.proc);
   s.proc.stdout.on('data', d => { s.log += d; });
   s.proc.stderr.on('data', d => { s.log += d; });
@@ -60,7 +60,7 @@ open(folder + '/empty.pdf', 'wb').write(b'')
 });
 test.after(() => { servers.forEach(p => p.kill()); fs.rmSync(dir, { recursive: true, force: true }); });
 
-// Each request comes from its own address, so the limit on requests per minute stays out of the way
+// Each request comes from its own address, so the limit per visitor stays out of the way. The total for everyone is raised in startServer
 async function send(server, route, fields = {}, file = 'plain.pdf') {
   const f = new FormData();
   if (file) f.append('file', new Blob([Buffer.isBuffer(file) ? file : fs.readFileSync(at(file))], { type: 'application/pdf' }), 'in.pdf');
@@ -71,9 +71,9 @@ async function send(server, route, fields = {}, file = 'plain.pdf') {
   try { json = JSON.parse(raw); } catch (_) { assert.fail(`not JSON: ${raw.slice(0, 200)}`); }
   return { res, raw, json };
 }
-function assertKind({ res, raw, json }, want) {
+function assertKind({ res, raw, json }, want, keys = ['error', 'ok']) {
   assert.strictEqual(json.ok, false);
-  assert.deepStrictEqual(Object.keys(json).sort(), ['error', 'ok']);
+  assert.deepStrictEqual(Object.keys(json).sort(), keys);
   assert.doesNotMatch(raw, TECHNICAL);
   assert.doesNotMatch(json.error, /[\u2013\u2014!]| - /);
   assert.ok(json.error.length > 10, 'the message should say something');
@@ -229,7 +229,7 @@ test('too many requests and a missing key read like a person wrote them', async 
     reply = { res, raw, json: JSON.parse(raw) };
   }
   assert.strictEqual(reply.res.status, 429);
-  assertKind(reply, /wait a minute/);
+  assertKind(reply, /wait a minute/, ['error', 'ok', 'retry']);           // retry: the app offers Try again
   const keyed = await startServer(38423, { API_KEY: 'k' });
   reply = await send(keyed, '/encrypt', { userPassword: 'x' });
   assert.strictEqual(reply.res.status, 401);
