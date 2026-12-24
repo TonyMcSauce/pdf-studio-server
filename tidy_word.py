@@ -10,8 +10,9 @@ apply() corrects these. The library stays on the version in the Dockerfile, and 
 import functools
 import sys
 
+from in_sight import SLIVER, drawings, finish_words
+
 THIN = 3              # points: a shape at most this wide is a ruled line
-SLIVER = .3           # points: the width given to a letter the page hides
 START = 6             # points: how close to its column's left edge a heading has to start
 CELL_ORDER = ('cnfStyle', 'tcW', 'gridSpan', 'hMerge', 'vMerge', 'tcBorders', 'shd', 'noWrap', 'tcMar', 'textDirection', 'tcFitText', 'vAlign', 'hideMark')
 TABLE_ORDER = ('tblStyle', 'tblpPr', 'tblOverlap', 'bidiVisual', 'tblStyleRowBandSize', 'tblStyleColBandSize', 'tblW', 'jc',
@@ -19,41 +20,6 @@ TABLE_ORDER = ('tblStyle', 'tblpPr', 'tblOverlap', 'bidiVisual', 'tblStyleRowBan
 SIDES = ('top', 'left', 'bottom', 'right')
 
 _applied = False
-
-
-# ── Words the page cuts off ──
-
-def finish_words(blocks, page):
-    """Give back the end of each word the page cuts off. A number wider than its spreadsheet column is stored in full, but its
-    last digits are hidden, so 12345678901 reads as 1234567890. Only the word itself is completed: other hidden text stays out."""
-    import pymupdf
-    full = page.get_text('rawdict', flags=pymupdf.TEXT_CID_FOR_UNKNOWN_UNICODE)
-    at = lambda c: (round(c['origin'][0], 1), round(c['origin'][1], 1), c['c'])
-    spans = [span for block in blocks for line in block.get('lines', ()) for span in line['spans']]
-    seen = {at(c) for span in spans for c in span['chars']}
-    rest = {}                                                               # a letter in sight -> the hidden letters right after it
-    for block in full['blocks']:
-        for line in block.get('lines', ()):
-            for span in line['spans']:
-                chars = span['chars']
-                for i in range(1, len(chars)):
-                    if at(chars[i - 1]) in seen and at(chars[i]) not in seen and chars[i - 1]['c'].strip():
-                        end = i
-                        while end < len(chars) and chars[end]['c'].strip() and at(chars[end]) not in seen:
-                            end += 1
-                        if end > i:
-                            rest[at(chars[i - 1])] = chars[i:end]
-    if not rest:
-        return blocks
-    for span in spans:
-        chars = []
-        for c in span['chars']:
-            chars.append(c)
-            x0, y0, x1, y1 = c['bbox']
-            for hidden in rest.get(at(c), ()):                              # takes no room, so it stays in the cell of its word
-                chars.append({**hidden, 'bbox': (x1 - SLIVER, y0, x1, y1), 'origin': c['origin']})
-        span['chars'] = chars
-    return blocks
 
 
 # ── Lines of text that run through more than one cell ──
@@ -428,6 +394,22 @@ def apply():
             return blocks
 
     RawPageFitz._preprocess_text = whole_words
+
+    read_paths = RawPageFitz._init_paths
+
+    @functools.wraps(read_paths)
+    def paths_in_sight(self, **settings):
+        try:
+            paths, hidden = drawings(self.page_engine)
+        except Exception as err:
+            print(f'tidy_word: drawings read the plain way ({err})', file=sys.stderr)
+            hidden = False
+        if not hidden:
+            return read_paths(self, **settings)
+        from pdf2docx.shape.Paths import Paths
+        return Paths(parent=self).restore(paths)
+
+    RawPageFitz._init_paths = paths_in_sight
 
     @functools.wraps(thin_lines)
     def with_parted_lines(self, *args, **kwargs):                           # the first step once a page's text is plain lines
