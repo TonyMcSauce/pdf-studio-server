@@ -101,7 +101,9 @@ def turn_upright(doc, keeps_upward=False):
 def to_word(input_pdf, output_docx):
     from pdf2docx import Converter
     import faster_word
+    import tidy_word
     faster_word.apply()
+    tidy_word.apply()
 
     cv = Converter(input_pdf)
     try:
