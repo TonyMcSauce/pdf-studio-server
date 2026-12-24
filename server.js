@@ -156,7 +156,7 @@ function convertWithKeepAlive(req, res, type, ext) {
   const inFile  = path.join(tmpDir, 'input.pdf');
   const outFile = path.join(tmpDir, `output.${ext}`);
 
-  console.log(`[${type}] ${req.file.originalname} (${(req.file.size / 1024).toFixed(1)} KB)`);
+  console.log(`[${type}] job started (${(req.file.size / 1024).toFixed(1)} KB)`);
   fs.writeFileSync(inFile, req.file.buffer);
 
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -202,7 +202,7 @@ function convertWithKeepAlive(req, res, type, ext) {
         data:     fileBytes.toString('base64'),
       });
       res.end(payload);
-      console.log(`[done] ${safeName} (${(fileBytes.length / 1024).toFixed(1)} KB)`);
+      console.log(`[done] ${type} (${(fileBytes.length / 1024).toFixed(1)} KB)`);
     } catch (readErr) {
       cleanup(tmpDir);
       failJob(res, type, '', readErr);
