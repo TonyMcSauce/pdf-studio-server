@@ -970,6 +970,50 @@ class LinkTests(unittest.TestCase):
             self.assertEqual(links[1]['page'], 0)
 
 
+class RedactOverDrawingsTests(unittest.TestCase):
+    def redact(self, draw, box, turn=0):
+        path = make_pdf(draw)
+        with pymupdf.open(path) as doc:
+            doc[0].set_rotation(turn)
+            shown = pymupdf.Rect(box) * doc[0].rotation_matrix
+            shown.normalize()
+            doc.save(path + '.in.pdf')
+        out = path + '.out.pdf'
+        self.addCleanup(lambda: [os.remove(p) for p in (path + '.in.pdf', out)])
+        edit_engine.apply_edit_job(path + '.in.pdf', out, [], [{'page': 0, 'bbox': list(shown), 'color': '#000000'}])
+        doc = pymupdf.open(out)
+        self.addCleanup(doc.close)
+        doc[0].set_rotation(0)
+        return doc[0]
+
+    def test_a_coloured_page_and_the_lines_of_a_table_stay(self):
+        def draw(page, _i):
+            page.draw_rect(page.rect, color=None, fill=(0, 0, .5))
+            grid = page.new_shape()
+            for k in range(4):
+                grid.draw_line((50, 100 + k * 20), (350, 100 + k * 20))
+                grid.draw_line((50 + k * 100, 100), (50 + k * 100, 160))
+            grid.finish(color=(1, 1, 0))
+            grid.commit()
+            page.insert_text((154, 134), 'Secret', fontsize=11, color=(1, 1, 1))
+        for turn in (0, 90):
+            page = self.redact(draw, (145, 122, 200, 138), turn)
+            picture = page.get_pixmap()
+            self.assertEqual(picture.pixel(500, 700), (0, 0, 127), turn)          # the ground of the page
+            self.assertGreater(picture.pixel(300, 120)[0], 100, turn)             # a line of the table
+            self.assertEqual(picture.pixel(170, 130), (0, 0, 0), turn)
+            self.assertNotIn('Secret', page.get_text())
+
+    def test_a_signature_half_under_the_box_goes_whole(self):
+        def draw(page, _i):
+            page.draw_bezier((100, 100), (130, 60), (160, 140), (200, 100))
+            page.draw_polyline([(100, 300), (110, 290), (120, 300), (130, 290), (200, 300)])
+        for box, left in (((90, 80, 150, 120), 290), ((90, 280, 150, 310), 60)):
+            kept = [d for d in self.redact(draw, box).get_drawings() if d['type'] == 's']
+            self.assertEqual(len(kept), 1)
+            self.assertAlmostEqual(kept[0]['rect'].y0, left, delta=10)
+
+
 class LongFontNameTests(unittest.TestCase):
     def test_a_name_cut_at_24_characters_still_finds_its_page_font(self):
         self.assertTrue(edit_engine._same_font(edit_engine._clean('FranklinGothic-BookItali'),

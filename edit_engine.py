@@ -791,6 +791,22 @@ def clear_spoken_text(page):
             doc.update_stream(xref, new)
 
 
+def _art_says_something(drawings, box):
+    """Whether line art under this box may be content, such as letters drawn as shapes, a signature or a chart, and not just the
+    ground behind it: a coloured page, a card or the lines of a table, whose pieces run on past the box."""
+    from pymupdf import Rect
+    for path in drawings:
+        if box.contains(path['rect']) or not box.intersects(Rect(path['rect']) + (-.1, -.1, .1, .1)):
+            continue                                              # goes with the box anyway, or is nowhere near it
+        for kind, *shape in path['items']:
+            points = Rect(shape[0]).quad if kind == 're' else shape[0] if kind == 'qu' else [p for p in shape if isinstance(p, tuple)]
+            xs, ys = [p[0] for p in points], [p[1] for p in points]
+            around = Rect(min(xs) - .1, min(ys) - .1, max(xs) + .1, max(ys) + .1)
+            if box.intersects(around) if kind == 'c' else box.contains(around):
+                return True
+    return False
+
+
 def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: list) -> list:
     """Text edits first (old text removed from the page, new text drawn at the same baseline), then
     redactions with true removal. Returns one report entry per edit, plus one per redaction that failed.
@@ -915,13 +931,18 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
         by_page.setdefault(pno, []).append(r)
     for pno, items in by_page.items():
         page, boxes = doc[pno], []
+        art = page.get_cdrawings()
+        ground, content = pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED, pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED
         for r in items:
             box = pymupdf.Rect(*r['bbox']) * page.derotation_matrix                     # the box is where it shows on screen; the page content is unrotated
             box.normalize()
-            boxes.append(box)
-            page.add_redact_annot(box, fill=_hex_rgb01(r.get('color', '#000000')))
-        clear_overlays(page, boxes)
-        page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS, graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED)
+            boxes.append((box, _hex_rgb01(r.get('color', '#000000')), content if _art_says_something(art, box) else ground))
+        clear_overlays(page, [box for box, *_ in boxes])
+        for kind in sorted({kind for *_, kind in boxes}, reverse=True):      # a removed drawing goes whole, so the ground is only taken when it must be
+            for box, fill, which in boxes:
+                if which == kind:
+                    page.add_redact_annot(box, fill=fill)
+            page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS, graphics=kind)
         clear_spoken_text(page)
 
     try:
