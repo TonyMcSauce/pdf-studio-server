@@ -948,6 +948,28 @@ class RedactionLeavesNothingTests(unittest.TestCase):
                 self.assertEqual(doc[0].get_text().strip(), 'stays')
 
 
+class LinkTests(unittest.TestCase):
+    def test_changed_words_keep_their_link_and_cleared_words_lose_it(self):
+        def draw(page, i):
+            for n, y in enumerate((100, 200, 300)):
+                page.insert_text((72, y), f'Line {n} of page {i}', fontsize=12)
+                box = pymupdf.Rect(72, y - 12, 160, y + 4)
+                page.insert_link({'kind': pymupdf.LINK_URI, 'uri': f'https://example.test/{n}', 'from': box} if n != 1 else
+                                 {'kind': pymupdf.LINK_GOTO, 'page': 0, 'to': pymupdf.Point(0, 50), 'from': box})
+            page.set_cropbox(pymupdf.Rect(20, 30, 600, 700))
+        path = make_pdf(draw, pages=2)
+        out = path + '.out.pdf'
+        self.addCleanup(lambda: os.remove(out))
+        with pymupdf.open(path) as doc:
+            before = [(link['kind'], link.get('uri'), link['from'].round()) for link in doc[1].get_links()]
+        edits = [{'id': f'p1l{n}', 'page': 1, 'newText': text} for n, text in enumerate(('Other words', 'More words', ''))]
+        edit_engine.apply_edit_job(path, out, edits, [])
+        with pymupdf.open(out) as doc:
+            links = doc[1].get_links()
+            self.assertEqual([(link['kind'], link.get('uri'), link['from'].round()) for link in links], before[:2])
+            self.assertEqual(links[1]['page'], 0)
+
+
 class LongFontNameTests(unittest.TestCase):
     def test_a_name_cut_at_24_characters_still_finds_its_page_font(self):
         self.assertTrue(edit_engine._same_font(edit_engine._clean('FranklinGothic-BookItali'),

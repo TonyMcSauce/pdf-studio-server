@@ -753,6 +753,19 @@ def _plan_cell(doc, pno, cells, cell, e, new_text):
             [(x, y, words, choice, size * scale, color, stroke) for x, y, words in rows])
 
 
+def put_back_links(page, before, cleared):
+    """Removing old words also removes the links on them. The new words keep the link, unless the text was cleared."""
+    left = {link['xref'] for link in page.get_links()}
+    for link in before:
+        spot = link['from']
+        if link['xref'] in left or any(box.contains((spot.tl + spot.br) / 2) for box in cleared):
+            continue
+        try:
+            page.insert_link(link)
+        except Exception as err:                              # an unusual link: the words matter more
+            print(f'[edit] page {page.number + 1}: a link was lost ({err})', file=sys.stderr)
+
+
 def clear_overlays(page, boxes):
     """Remove the form fields and notes that touch a redaction. apply_redactions only cleans the page itself, so a filled field
     would keep its words in the file and even show them on top of the box, and a highlight would keep its comment."""
@@ -872,7 +885,10 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
             # A thin band through the lower middle of the letters. Every old letter's box crosses it, but the lines above and
             # below, whose boxes overlap this one when text is set tightly (10 pt apart at 12 pt), do not.
             page.add_redact_annot(pymupdf.Rect(x0, oy - 0.26 * size, x1, oy - 0.14 * size), fill=False)     # no fill: the page keeps its own background
+        links = page.get_links()
         page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE)
+        cleared = [line['bbox'] for _eid, line, text, *_ in items if text is None] + [cell['box'] for cell, rows in in_cells if not rows]
+        put_back_links(page, links, [pymupdf.Rect(box) for box in cleared])
         for k, (_eid, line, text, drawn, scale, stroke) in enumerate(items):
             if text is None:
                 continue
