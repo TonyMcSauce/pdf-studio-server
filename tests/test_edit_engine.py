@@ -837,6 +837,23 @@ class SubsetReuseTests(unittest.TestCase):
         self.assertEqual(edit_engine.choose_font(doc, 0, line, 'Hello', False, False).source, 'substitute')
 
 
+class EditedBeforeTests(unittest.TestCase):
+    """A saved file is opened and edited again. The fonts of the first edit are still in it."""
+
+    def test_a_second_edit_is_drawn_in_its_own_font(self):
+        def draw(page, _i):
+            page.insert_text((72, 100), 'First line', fontsize=14, fontname='helv')
+            page.insert_text((72, 200), 'Second line', fontsize=14, fontname='cour')
+        path = make_pdf(draw)
+        again, last = path + '.1.pdf', path + '.2.pdf'
+        self.addCleanup(lambda: [os.remove(p) for p in (again, last) if os.path.exists(p)])
+        edit_engine.apply_edit_job(path, again, [{'id': 'p0l0', 'page': 0, 'newText': 'First change'}], [])
+        line = next(ln for ln in edit_engine.extract_lines(again)['pages'][0]['lines'] if 'Second' in ln['text'])
+        edit_engine.apply_edit_job(again, last, [{'id': line['id'], 'page': 0, 'newText': 'Second change'}], [])
+        fonts = {ln['text']: ln['font'] for ln in edit_engine.extract_lines(last)['pages'][0]['lines']}
+        self.assertEqual(fonts, {'First change': 'LiberationSans', 'Second change': 'LiberationMono'})
+
+
 class LongFontNameTests(unittest.TestCase):
     def test_a_name_cut_at_24_characters_still_finds_its_page_font(self):
         self.assertTrue(edit_engine._same_font(edit_engine._clean('FranklinGothic-BookItali'),

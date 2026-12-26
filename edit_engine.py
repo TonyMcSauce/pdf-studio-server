@@ -686,6 +686,14 @@ _PLAIN = {b'00a0': b'0020', b'2010': b'002d', b'00ad': b'002d', b'2011': b'002d'
 _SINGLE = re.compile(rb'^((<[0-9a-f]+>) (?:\2 )?<)(00a0|2010|00ad|2011)>', re.I | re.M)
 
 
+def _first_font_number(doc):
+    """A number no font name in the file uses yet. A file edited before still has the fonts of that edit, and PyMuPDF draws
+    with the old font when a name comes back, whatever font it is given."""
+    names = (f[4] for page in doc for f in page.get_fonts())
+    used = [int(m.group(1)) for m in (re.match(r'^e[cd](\d+)x', name or '') for name in names) if m]
+    return max(used, default=-1) + 1
+
+
 def _plain_letters(doc):
     """Fonts often draw a hyphen and a blank with the same shape as their typographic cousins, and MuPDF then notes the cousin.
     Make the text we drew read back as what was typed, so searching and copying find it."""
@@ -801,6 +809,7 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
         report.append(_report(eid, 'applied', fontSource=main.source, fontName=main.name,
                               missing=missing, scale=fit.scale, note=note))
 
+    first = _first_font_number(doc)
     for pno in sorted({*work, *cell_work}):
         page, items, in_cells = doc[pno], work.get(pno, []), cell_work.get(pno, [])
         full = [cell for cell, _rows in in_cells if not cell['empty']]
@@ -831,13 +840,13 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
                 shown = psize * scale if scale == 1.0 else int(psize * scale * 10) / 10.0      # same rounding down as the fit
                 extra = {'render_mode': 2, 'border_width': stroke, 'fill': _hex_rgb01(color)} if stroke > 0 else {}
                 page.insert_text((x, line['origin'][1]), piece, fontsize=shown, color=_hex_rgb01(color),
-                                 fontname=choice.builtin or f'ed{pno}x{k}r{j}', fontfile=choice.fontfile, **extra)
+                                 fontname=choice.builtin or f'ed{first + pno}x{k}r{j}', fontfile=choice.fontfile, **extra)
                 x += _measure(choice, piece, shown)
 
         for k, (_cell, rows) in enumerate(in_cells):
             for x, y, words, choice, psize, color, stroke in rows:
                 extra = {'render_mode': 2, 'border_width': stroke, 'fill': _hex_rgb01(color)} if stroke > 0 else {}
-                page.insert_text((x, y), words, fontsize=psize, color=_hex_rgb01(color), fontname=choice.builtin or f'ec{pno}x{k}',
+                page.insert_text((x, y), words, fontsize=psize, color=_hex_rgb01(color), fontname=choice.builtin or f'ec{first + pno}x{k}',
                                  fontfile=choice.fontfile, **extra)
 
     by_page = {}
