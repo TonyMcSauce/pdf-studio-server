@@ -936,6 +936,17 @@ class RedactionLeavesNothingTests(unittest.TestCase):
         for path in self.redact(draw):
             self.assertFalse(words_left_in(path, 'SECRETWORD'), path)
 
+    def test_the_copy_kept_for_reading_aloud_goes(self):
+        def draw(page, _i):
+            page.insert_text((72, 100), 'abc')
+            page.insert_text((72, 300), 'stays')
+            xref = page.get_contents()[0]
+            page.parent.update_stream(xref, b'/Span <</ActualText (SECRETWORD \\(two\\))>> BDC\n' + page.parent.xref_stream(xref) + b'\nEMC')
+        for path in self.redact(draw):
+            self.assertFalse(words_left_in(path, 'SECRETWORD'), path)
+            with pymupdf.open(path) as doc:
+                self.assertEqual(doc[0].get_text().strip(), 'stays')
+
 
 class LongFontNameTests(unittest.TestCase):
     def test_a_name_cut_at_24_characters_still_finds_its_page_font(self):

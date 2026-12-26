@@ -764,6 +764,20 @@ def clear_overlays(page, boxes):
         page.delete_annot(note)
 
 
+_SPOKEN = re.compile(rb'/ActualText\s*(?:<[0-9a-f\s]*>|\((?:\\.|[^\\()])*\))', re.I | re.S)
+
+
+def clear_spoken_text(page):
+    """A page can carry the words of a passage a second time, for copying and reading aloud. apply_redactions takes the letters
+    and leaves that copy, so it goes from every page that was redacted."""
+    doc = page.parent
+    for xref in {*page.get_contents(), *(x[0] for x in page.get_xobjects())}:
+        old = doc.xref_stream(xref) or b''
+        new = _SPOKEN.sub(b'', old)
+        if new != old:
+            doc.update_stream(xref, new)
+
+
 def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: list) -> list:
     """Text edits first (old text removed from the page, new text drawn at the same baseline), then
     redactions with true removal. Returns one report entry per edit, plus one per redaction that failed.
@@ -892,6 +906,7 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
             page.add_redact_annot(box, fill=_hex_rgb01(r.get('color', '#000000')))
         clear_overlays(page, boxes)
         page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS, graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED)
+        clear_spoken_text(page)
 
     try:
         _plain_letters(doc)
