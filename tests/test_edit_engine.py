@@ -983,6 +983,24 @@ class RedactionLeavesNothingTests(unittest.TestCase):
             self.assertTrue(words_left_in(new, 'A photo of the yard'), new)
 
 
+class RedactTurnedPageTests(unittest.TestCase):
+    def test_the_box_covers_the_words_on_a_turned_and_cropped_page(self):
+        for turn in (0, 90, 180, 270):
+            def draw(page, _i):
+                page.insert_text((200, 300), 'hidden', fontsize=20)
+                page.set_cropbox(pymupdf.Rect(100, 150, 500, 650))
+                page.set_rotation(turn)
+            path = make_pdf(draw)
+            with pymupdf.open(path) as doc:
+                box = (pymupdf.Rect(doc[0].get_text('words')[0][:4]) * doc[0].rotation_matrix).normalize()
+            out = path.replace('in.pdf', 'out.pdf')
+            edit_engine.apply_edit_job(path, out, [], [{'page': 0, 'bbox': list(box), 'color': '#ff0000'}])
+            with pymupdf.open(out) as doc, self.subTest(turn=turn):
+                middle = (box.tl + box.br) / 2
+                self.assertEqual(doc[0].get_pixmap().pixel(int(middle.x), int(middle.y))[:3], (255, 0, 0))
+                self.assertEqual((doc[0].rotation, doc[0].get_text().strip()), (turn, ''))
+
+
 class LinkTests(unittest.TestCase):
     def test_changed_words_keep_their_link_and_cleared_words_lose_it(self):
         def draw(page, i):

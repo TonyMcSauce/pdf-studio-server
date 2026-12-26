@@ -950,10 +950,12 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
         by_page.setdefault(pno, []).append(r)
     for pno, items in by_page.items():
         page, boxes = doc[pno], []
+        turn, back = page.rotation, page.derotation_matrix
+        page.set_rotation(0)                                      # PyMuPDF paints the box in the wrong place on a page that is both turned and cropped
         art = page.get_cdrawings()
         ground, content = pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED, pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED
         for r in items:
-            box = pymupdf.Rect(*r['bbox']) * page.derotation_matrix                     # the box is where it shows on screen; the page content is unrotated
+            box = pymupdf.Rect(*r['bbox']) * back                     # the box is where it shows on screen; the page content is unrotated
             box.normalize()
             boxes.append((box, _hex_rgb01(r.get('color', '#000000')), content if _art_says_something(art, box) else ground))
         clear_overlays(page, [box for box, *_ in boxes])
@@ -963,6 +965,7 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
                     page.add_redact_annot(box, fill=fill)
             page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS, graphics=kind)
         clear_spoken_text(page)
+        page.set_rotation(turn)
     if by_page:
         clear_descriptions(doc, by_page)
 
