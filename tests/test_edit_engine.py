@@ -898,9 +898,11 @@ class RedactionLeavesNothingTests(unittest.TestCase):
 
     def redact(self, draw):
         """The file after both ways of redacting: the workspace's, and the older route's."""
+        return self.redact_file(make_pdf(draw))
+
+    def redact_file(self, path):
         import json
         import convert
-        path = make_pdf(draw)
         self.assertTrue(words_left_in(path, 'SECRETWORD'))
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -946,6 +948,39 @@ class RedactionLeavesNothingTests(unittest.TestCase):
             self.assertFalse(words_left_in(path, 'SECRETWORD'), path)
             with pymupdf.open(path) as doc:
                 self.assertEqual(doc[0].get_text().strip(), 'stays')
+
+
+    def test_a_value_kept_above_the_field_goes(self):
+        def draw(page, _i):
+            field = pymupdf.Widget()
+            field.field_type, field.field_name, field.field_value, field.rect = pymupdf.PDF_WIDGET_TYPE_TEXT, 'a', 'x', pymupdf.Rect(72, 85, 250, 105)
+            page.add_widget(field)
+            doc, xref = page.parent, next(page.widgets()).xref
+            parent = doc.get_new_xref()
+            doc.update_object(parent, f'<</FT/Tx/T(a)/V(SECRETWORD)/DV(SECRETWORD)/Kids[{xref} 0 R]>>')
+            for key, value in (('Parent', f'{parent} 0 R'), ('V', 'null'), ('T', 'null')):
+                doc.xref_set_key(xref, key, value)
+            doc.xref_set_key(doc.pdf_catalog(), 'AcroForm/Fields', f'[{parent} 0 R]')
+        for path in self.redact(draw):
+            self.assertFalse(words_left_in(path, 'SECRETWORD'), path)
+
+    def test_descriptions_of_the_page_go_and_those_of_other_pages_stay(self):
+        def draw(page, i):
+            page.insert_text((72, 100), 'abc')
+            if i == 0:
+                return
+            doc = page.parent
+            top, first, second, listed = (doc.get_new_xref() for _ in range(4))
+            doc.update_object(first, f'<</Type/StructElem/S/Span/P {top} 0 R/Pg {doc.page_xref(0)} 0 R/ActualText(SECRETWORD)/Alt(SECRETWORD)/K 0>>')
+            doc.update_object(second, f'<</Type/StructElem/S/Figure/P {top} 0 R/Pg {doc.page_xref(1)} 0 R/Alt(A photo of the yard)/K 0>>')
+            doc.update_object(top, f'<</Type/StructTreeRoot/K[{first} 0 R {second} 0 R]>>')
+            doc.xref_set_key(doc.pdf_catalog(), 'StructTreeRoot', f'{top} 0 R')
+            doc.update_object(listed, '<</ActualText(SECRETWORD)>>')
+            doc.xref_set_key(int(doc.xref_get_key(doc.page_xref(0), 'Resources')[1].split()[0]), 'Properties', f'<</MC0 {listed} 0 R>>')
+        path = make_pdf(draw, pages=2)
+        for new in self.redact_file(path):
+            self.assertFalse(words_left_in(new, 'SECRETWORD'), new)
+            self.assertTrue(words_left_in(new, 'A photo of the yard'), new)
 
 
 class LinkTests(unittest.TestCase):

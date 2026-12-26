@@ -777,7 +777,7 @@ def clear_overlays(page, boxes):
         page.delete_annot(note)
 
 
-_SPOKEN = re.compile(rb'/ActualText\s*(?:<[0-9a-f\s]*>|\((?:\\.|[^\\()])*\))', re.I | re.S)
+_SPOKEN = re.compile(rb'/ActualText\s*(?:<[0-9a-f\s]*>|\((?:\\.|[^\\()]|\((?:\\.|[^\\()])*\))*\))', re.I | re.S)
 
 
 def clear_spoken_text(page):
@@ -789,6 +789,25 @@ def clear_spoken_text(page):
         new = _SPOKEN.sub(b'', old)
         if new != old:
             doc.update_stream(xref, new)
+
+
+def clear_descriptions(doc, pages):
+    """The words of a redacted page can also sit in the document's structure, or in a list the page points to. Alternative
+    texts on other pages stay."""
+    here = {doc.page_xref(pno) for pno in pages}
+    for xref in range(1, doc.xref_length()):
+        try:
+            text = doc.xref_object(xref, compressed=True)
+            if re.search(r'/S\s*/', text) and re.search(r'/P \d+ 0 R', text) and doc.xref_get_key(xref, 'S')[0] == 'name':
+                kind, page = doc.xref_get_key(xref, 'Pg')
+                if kind != 'xref' or int(page.split()[0]) in here:
+                    for key in ('ActualText', 'Alt', 'E'):
+                        if doc.xref_get_key(xref, key)[0] != 'null':
+                            doc.xref_set_key(xref, key, 'null')
+            elif '/ActualText' in text:
+                doc.update_object(xref, _SPOKEN.sub(b'', text.encode('utf-8', 'surrogateescape')).decode('utf-8', 'surrogateescape'))
+        except Exception as err:                                  # a broken object nobody can read either
+            print(f'[redact] object {xref} was left as it is ({err})', file=sys.stderr)
 
 
 def _art_says_something(drawings, box):
@@ -944,6 +963,8 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
                     page.add_redact_annot(box, fill=fill)
             page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS, graphics=kind)
         clear_spoken_text(page)
+    if by_page:
+        clear_descriptions(doc, by_page)
 
     try:
         _plain_letters(doc)
