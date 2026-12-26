@@ -883,6 +883,60 @@ class FormFieldTests(unittest.TestCase):
                          [('Name', True, None), ('', False, 'form-field'), ('', True, None), ('', True, None)])
 
 
+def words_left_in(path, words):
+    """Whether any object of the file, in use or not, still holds the words."""
+    with pymupdf.open(path) as doc:
+        for xref in range(1, doc.xref_length()):
+            held = doc.xref_object(xref).encode() + (doc.xref_stream(xref) or b'' if doc.xref_is_stream(xref) else b'')
+            if words.encode() in held or words.encode().hex().encode() in held.lower():
+                return True
+    return False
+
+
+class RedactionLeavesNothingTests(unittest.TestCase):
+    BOX = {'page': 0, 'bbox': [60, 80, 300, 110], 'color': '#000000'}
+
+    def redact(self, draw):
+        """The file after both ways of redacting: the workspace's, and the older route's."""
+        import json
+        import convert
+        path = make_pdf(draw)
+        self.assertTrue(words_left_in(path, 'SECRETWORD'))
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        new, old, boxes = (os.path.join(folder.name, name) for name in ('new.pdf', 'old.pdf', 'boxes.json'))
+        edit_engine.apply_edit_job(path, new, [], [self.BOX])
+        with open(boxes, 'w') as f:
+            json.dump([self.BOX], f)
+        convert.redact_apply(path, old, boxes)
+        return new, old
+
+    def test_the_words_are_nowhere_in_the_file(self):
+        for path in self.redact(lambda p, i: p.insert_text((72, 100), 'SECRETWORD')):
+            self.assertFalse(words_left_in(path, 'SECRETWORD'), path)
+
+    def test_a_filled_form_field_goes_and_other_fields_stay(self):
+        def draw(page, _i):
+            for name, value, y in (('a', 'SECRETWORD', 85), ('b', 'Stays', 185)):
+                field = pymupdf.Widget()
+                field.field_type, field.field_name, field.field_value = pymupdf.PDF_WIDGET_TYPE_TEXT, name, value
+                field.rect = pymupdf.Rect(72, y, 250, y + 20)
+                page.add_widget(field)
+        for path in self.redact(draw):
+            self.assertFalse(words_left_in(path, 'SECRETWORD'), path)
+            with pymupdf.open(path) as doc:
+                self.assertEqual([w.field_value for w in doc[0].widgets()], ['Stays'])
+
+    def test_the_comment_of_a_highlight_goes(self):
+        def draw(page, _i):
+            page.insert_text((72, 100), 'hello there')
+            mark = page.add_highlight_annot((72, 85, 150, 105))
+            mark.set_info(content='SECRETWORD')
+            mark.update()
+        for path in self.redact(draw):
+            self.assertFalse(words_left_in(path, 'SECRETWORD'), path)
+
+
 class LongFontNameTests(unittest.TestCase):
     def test_a_name_cut_at_24_characters_still_finds_its_page_font(self):
         self.assertTrue(edit_engine._same_font(edit_engine._clean('FranklinGothic-BookItali'),

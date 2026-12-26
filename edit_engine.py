@@ -753,6 +753,17 @@ def _plan_cell(doc, pno, cells, cell, e, new_text):
             [(x, y, words, choice, size * scale, color, stroke) for x, y, words in rows])
 
 
+def clear_overlays(page, boxes):
+    """Remove the form fields and notes that touch a redaction. apply_redactions only cleans the page itself, so a filled field
+    would keep its words in the file and even show them on top of the box, and a highlight would keep its comment."""
+    from pymupdf import PDF_ANNOT_REDACT
+    touched = lambda thing: any(box.intersects(thing.rect) for box in boxes)
+    for field in [w for w in page.widgets() or [] if touched(w)]:
+        page.delete_widget(field)
+    for note in [a for a in page.annots() or [] if a.type[0] != PDF_ANNOT_REDACT and touched(a)]:
+        page.delete_annot(note)
+
+
 def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: list) -> list:
     """Text edits first (old text removed from the page, new text drawn at the same baseline), then
     redactions with true removal. Returns one report entry per edit, plus one per redaction that failed.
@@ -873,11 +884,13 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
             continue
         by_page.setdefault(pno, []).append(r)
     for pno, items in by_page.items():
-        page = doc[pno]
+        page, boxes = doc[pno], []
         for r in items:
             box = pymupdf.Rect(*r['bbox']) * page.derotation_matrix                     # the box is where it shows on screen; the page content is unrotated
             box.normalize()
+            boxes.append(box)
             page.add_redact_annot(box, fill=_hex_rgb01(r.get('color', '#000000')))
+        clear_overlays(page, boxes)
         page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS, graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED)
 
     try:

@@ -403,7 +403,7 @@ def apply_text_edits(input_pdf, output_pdf, edits_json_path):
             baseline_y = rect.y1 - _font_descender_fraction(fontname) * fit_size
             page.insert_text((rect.x0, baseline_y), new_text, fontsize=fit_size, fontname=fontname, color=color)
 
-    doc.save(output_pdf)
+    doc.save(output_pdf, garbage=3, deflate=True)        # garbage: the old words would otherwise stay in the file, out of use but readable
     doc.close()
     print(f"OK: {output_pdf}")
 
@@ -417,6 +417,7 @@ def redact_apply(input_pdf, output_pdf, redactions_json_path):
     problem — apply_redactions() removes the underlying content stream
     data in the box, not just its visual appearance."""
     import fitz
+    from edit_engine import clear_overlays
     with open(redactions_json_path, "r", encoding="utf-8") as f:
         redactions = json.load(f)
 
@@ -430,9 +431,10 @@ def redact_apply(input_pdf, output_pdf, redactions_json_path):
         for r in page_reds:
             fill = _hex_to_rgb01(r.get("color", "#000000"))
             page.add_redact_annot(fitz.Rect(*r["bbox"]), fill=fill)
+        clear_overlays(page, [fitz.Rect(*r["bbox"]) for r in page_reds])
         page.apply_redactions()
 
-    doc.save(output_pdf)
+    doc.save(output_pdf, garbage=3, deflate=True)        # garbage: the page as it was would otherwise stay in the file, out of use but readable
     doc.close()
     print(f"OK: {output_pdf}")
 
