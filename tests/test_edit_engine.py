@@ -854,6 +854,35 @@ class EditedBeforeTests(unittest.TestCase):
         self.assertEqual(fonts, {'First change': 'LiberationSans', 'Second change': 'LiberationMono'})
 
 
+class FormFieldTests(unittest.TestCase):
+    """What was typed into a form field or a note is not part of the page, so an edit cannot replace it."""
+
+    def test_a_filled_field_and_a_note_are_not_offered_as_lines(self):
+        def draw(page, _i):
+            page.insert_text((72, 60), 'Name', fontsize=11)
+            field = pymupdf.Widget()
+            field.field_type, field.field_name, field.field_value = pymupdf.PDF_WIDGET_TYPE_TEXT, 'name', 'Made Up'
+            field.rect = pymupdf.Rect(72, 85, 250, 105)
+            page.add_widget(field)
+            page.add_freetext_annot((72, 285, 250, 305), 'A typed note')
+        self.assertEqual([ln['text'] for ln in edit_engine.extract_lines(make_pdf(draw))['pages'][0]['lines']], ['Name'])
+
+    def test_an_empty_cell_with_a_field_in_it_is_left_to_the_field(self):
+        def draw(page, _i):
+            for x in (50, 150, 250):
+                page.draw_line((x, 50), (x, 90))
+            for y in (50, 70, 90):
+                page.draw_line((50, y), (250, y))
+            page.insert_text((54, 64), 'Name')
+            field = pymupdf.Widget()
+            field.field_type, field.field_name, field.field_value = pymupdf.PDF_WIDGET_TYPE_TEXT, 'name', 'Made Up'
+            field.rect = pymupdf.Rect(152, 52, 248, 68)
+            page.add_widget(field)
+        cells = edit_engine.extract_lines(make_pdf(draw))['pages'][0]['cells']
+        self.assertEqual([(c['text'], c['editable'], c['reason']) for c in cells],
+                         [('Name', True, None), ('', False, 'form-field'), ('', True, None), ('', True, None)])
+
+
 class LongFontNameTests(unittest.TestCase):
     def test_a_name_cut_at_24_characters_still_finds_its_page_font(self):
         self.assertTrue(edit_engine._same_font(edit_engine._clean('FranklinGothic-BookItali'),

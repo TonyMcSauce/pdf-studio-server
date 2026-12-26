@@ -165,12 +165,23 @@ def _dominant_run(runs):
     return max(runs, key=lambda r: len(r['text'].replace(' ', ''))) if runs else {}
 
 
+def _open_bare(pdf_path):
+    """The file without its form fields and notes, in memory only. PyMuPDF reads their words as if they were part of the page,
+    but an edit cannot reach them: the new text would land on top of the old."""
+    import pymupdf
+    doc = pymupdf.open(pdf_path)
+    if doc.is_pdf:
+        for pno in range(len(doc)):
+            doc.xref_set_key(doc.page_xref(pno), 'Annots', 'null')
+    return doc
+
+
 def extract_lines(pdf_path: str) -> dict:
     """Every text line of every page, with what the workspace needs to edit it. Blank lines are skipped. A page with a ruled
     table also has its cells, and in 'inCells' the lines those cells take the place of."""
     import pymupdf
     import table_cells
-    doc = pymupdf.open(pdf_path)
+    doc, whole = _open_bare(pdf_path), pymupdf.open(pdf_path)
     pages = []
     for pno in range(len(doc)):
         page = doc[pno]
@@ -227,9 +238,14 @@ def extract_lines(pdf_path: str) -> dict:
             cells, taken = table_cells.cells_of(page, pno, lines, lambda spans: _line_runs(spans, fonts))
         except Exception as err:                                  # the lines alone still let people edit
             print(f'[cells] page {pno + 1} has lines only ({err})', file=sys.stderr)
+        fields = [w.rect for w in whole[pno].widgets() or []] if cells else []
+        for cell in cells:                                        # words typed there would lie under the field
+            if cell['empty'] and any(pymupdf.Rect(cell['box']).contains((f.tl + f.br) / 2) for f in fields):
+                cell.update(editable=False, reason='form-field')
         pages.append({'pageIndex': pno, 'width': float(page.rect.width), 'height': float(page.rect.height),
                       'rotation': int(page.rotation), 'lines': lines, 'cells': cells, 'inCells': taken})
     doc.close()
+    whole.close()
     return {'pages': pages}
 
 
@@ -750,7 +766,7 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
             lines[ln['id']] = ln
         for cell in pg['cells']:
             cells[cell['id']] = cell
-    doc = pymupdf.open(input_pdf)
+    doc, bare = pymupdf.open(input_pdf), _open_bare(input_pdf)
     report = []
     work = {}                                            # page number -> planned edits
     cell_work = {}                                       # page number -> planned cells
@@ -815,7 +831,7 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
         full = [cell for cell, _rows in in_cells if not cell['empty']]
         bands = []
         while full:
-            bands, hurt = table_cells.bands(page, full)
+            bands, hurt = table_cells.bands(bare[pno], full)
             beside = [cells[f'p{pno}c{n}'] for n in sorted(hurt)]
             again = [(cell, _plan_cell(doc, pno, cells, cell, {}, cell['text'])[1]) for cell in beside if cell['editable']]
             again = [(cell, rows) for cell, rows in again if rows]
