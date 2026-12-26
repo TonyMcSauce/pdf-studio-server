@@ -196,6 +196,8 @@ def to_excel(input_pdf, output_xlsx):
 
 def encrypt_pdf(input_pdf, output_pdf, user_pwd, owner_pwd):
     import pikepdf
+    if max(len(user_pwd.encode()), len(owner_pwd.encode())) > 127:          # the most a PDF can hold: a longer one would lock the file for good
+        raise UserMessage("This password is too long for a PDF. Please choose a shorter one.")
     with pikepdf.open(input_pdf) as pdf:
         pdf.save(output_pdf, encryption=pikepdf.Encryption(
             user=user_pwd, owner=owner_pwd, R=6

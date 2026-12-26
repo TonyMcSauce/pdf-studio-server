@@ -153,6 +153,12 @@ test('spaces around a password are handled as before', async () => {
   assertKind(await send(real, '/encrypt', { userPassword: '   ' }), /password/i);
 });
 
+test('a password longer than a PDF can hold is refused, as no one could open the file again', async () => {
+  assertKind(await send(real, '/encrypt', { userPassword: '\u5bc6'.repeat(43) }), /too long/);
+  const longest = 'x'.repeat(127);
+  assert.match(textOf(Buffer.from((await unlock(await protect({ userPassword: longest }), longest)).json.data, 'base64')), /\w/);
+});
+
 test('the owner password is separate when given and is the user password when not', async () => {
   const both = await protect({ userPassword: 'reader', ownerPassword: 'öwner' });
   for (const pwd of ['reader', 'öwner']) assert.strictEqual((await unlock(both, pwd)).json.ok, true, pwd);
