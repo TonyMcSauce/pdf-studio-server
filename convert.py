@@ -185,8 +185,9 @@ def to_excel(input_pdf, output_xlsx):
             else:
                 # No tables — extract raw text into column A
                 text = page.extract_text() or ''
-                for line in text.split('\n'):
-                    ws.append([line])
+                for at, line in enumerate(text.split('\n'), 1):
+                    if line:
+                        ws.cell(at, 1, xml_safe(line)).data_type = 's'
     if not wb.sheetnames:
         wb.create_sheet("Sheet1")
     wb.save(output_xlsx)

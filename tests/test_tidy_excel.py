@@ -75,6 +75,25 @@ class TidyExcel(unittest.TestCase):
                                 ['=1+1', 'Plain'], ['', ''], ['Next', 'Table']])
         self.assertEqual(page['A3'].data_type, 's')
 
+    def test_a_page_without_a_table_keeps_text_as_text(self):
+        def draw(path):
+            doc = pymupdf.open()
+            page = doc.new_page()
+            page.insert_text((72, 72), 'Total cost')
+            page.insert_text((72, 92), '=1+1 is two')
+            page.insert_text((72, 112), 'NextX step')
+            # Some programs note a letter as a control character, which a spreadsheet cannot hold
+            font = next(x for x in range(1, doc.xref_length()) if doc.xref_get_key(x, 'Type')[1] == '/Font')
+            note = doc.get_new_xref()
+            doc.update_object(note, '<<>>')
+            doc.update_stream(note, b'begincmap 1 begincodespacerange <00> <FF> endcodespacerange 2 beginbfrange <20> <57> <0020> <59> <7E> <0059> '
+                                    b'endbfrange 1 beginbfchar <58> <0002> endbfchar endcmap')
+            doc.xref_set_key(font, 'ToUnicode', f'{note} 0 R')
+            doc.save(path)
+            doc.close()
+        page = self.convert(draw)
+        self.assertEqual([(cell.value, cell.data_type) for cell in page['A']], [('Total cost', 's'), ('=1+1 is two', 's'), ('Next step', 's')])
+
 
 if __name__ == '__main__':
     unittest.main()
