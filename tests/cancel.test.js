@@ -9,7 +9,7 @@ const path = require('node:path');
 
 const PORT = 38418;
 const BASE = `http://127.0.0.1:${PORT}`;
-let server, pdf, log = '';
+let server, pdf, fontPdf, temp, log = '';
 
 test.before(async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cancel-'));
@@ -24,7 +24,20 @@ for n in range(400):
         p.insert_text((40, y), f'Line {y} on page {n} with enough words to make the work real', fontsize=9, fontname='helv')
 d.save(sys.argv[1])
 `, pdf]);
-  server = spawn('node', [path.join(__dirname, '..', 'server.js')], { env: { ...process.env, PORT: String(PORT), API_KEY: '' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  fontPdf = path.join(dir, 'font.pdf');
+  // A font that is in the file whole is written to disk while the job runs
+  execFileSync('python3', ['-c', `
+import pymupdf, sys
+d = pymupdf.open()
+for n in range(150):
+    p = d.new_page()
+    for y in range(60, 780, 14):
+        p.insert_text((40, y), f'Line {y} on page {n} with enough words to make the work real', fontsize=9, fontname='cal', fontfile='/usr/share/fonts/truetype/crosextra/Carlito-Regular.ttf')
+d.save(sys.argv[1], garbage=3)
+`, fontPdf]);
+  temp = path.join(dir, 'temp');
+  fs.mkdirSync(temp);
+  server = spawn('node', [path.join(__dirname, '..', 'server.js')], { env: { ...process.env, PORT: String(PORT), API_KEY: '', TMPDIR: temp }, stdio: ['ignore', 'pipe', 'pipe'] });
   server.stdout.on('data', d => { log += d; });
   for (let i = 0; i < 50; i++) {
     try { await fetch(`${BASE}/ping`); return; } catch (_) { await new Promise(r => setTimeout(r, 100)); }
@@ -57,4 +70,18 @@ test('a cancelled request stops its job and the server keeps working', async () 
 
   const ping = await (await fetch(`${BASE}/ping`)).json();
   assert.strictEqual(ping.ok, true);
+});
+
+test('a cancelled job leaves no temporary files behind', async () => {
+  const form = new FormData();
+  form.append('file', new Blob([fs.readFileSync(fontPdf)], { type: 'application/pdf' }), 'font.pdf');
+  const ctrl = new AbortController();
+  const req = fetch(`${BASE}/edit-pdf/lines`, { method: 'POST', body: form, signal: ctrl.signal }).catch(e => e);
+  const files = () => fs.readdirSync(temp, { recursive: true }).map(String);
+  for (let i = 0; i < 200 && !files().some(f => f.endsWith('.ttf')); i++) await new Promise(r => setTimeout(r, 25));
+  assert.ok(files().some(f => f.endsWith('.ttf')), 'the job should have written its font before we cancel');
+  ctrl.abort();
+  await req;
+  for (let i = 0; i < 40 && (jobsRunning() || files().length); i++) await new Promise(r => setTimeout(r, 50));
+  assert.deepStrictEqual(files(), []);
 });

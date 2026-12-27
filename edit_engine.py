@@ -165,12 +165,23 @@ def _dominant_run(runs):
     return max(runs, key=lambda r: len(r['text'].replace(' ', ''))) if runs else {}
 
 
+def _open_bare(pdf_path):
+    """The file without its form fields and notes, in memory only. PyMuPDF reads their words as if they were part of the page,
+    but an edit cannot reach them: the new text would land on top of the old."""
+    import pymupdf
+    doc = pymupdf.open(pdf_path)
+    if doc.is_pdf:
+        for pno in range(len(doc)):
+            doc.xref_set_key(doc.page_xref(pno), 'Annots', 'null')
+    return doc
+
+
 def extract_lines(pdf_path: str) -> dict:
     """Every text line of every page, with what the workspace needs to edit it. Blank lines are skipped. A page with a ruled
     table also has its cells, and in 'inCells' the lines those cells take the place of."""
     import pymupdf
     import table_cells
-    doc = pymupdf.open(pdf_path)
+    doc, whole = _open_bare(pdf_path), pymupdf.open(pdf_path)
     pages = []
     for pno in range(len(doc)):
         page = doc[pno]
@@ -227,9 +238,14 @@ def extract_lines(pdf_path: str) -> dict:
             cells, taken = table_cells.cells_of(page, pno, lines, lambda spans: _line_runs(spans, fonts))
         except Exception as err:                                  # the lines alone still let people edit
             print(f'[cells] page {pno + 1} has lines only ({err})', file=sys.stderr)
+        fields = [w.rect for w in whole[pno].widgets() or []] if cells else []
+        for cell in cells:                                        # words typed there would lie under the field
+            if cell['empty'] and any(pymupdf.Rect(cell['box']).contains((f.tl + f.br) / 2) for f in fields):
+                cell.update(editable=False, reason='form-field')
         pages.append({'pageIndex': pno, 'width': float(page.rect.width), 'height': float(page.rect.height),
                       'rotation': int(page.rotation), 'lines': lines, 'cells': cells, 'inCells': taken})
     doc.close()
+    whole.close()
     return {'pages': pages}
 
 
@@ -686,6 +702,14 @@ _PLAIN = {b'00a0': b'0020', b'2010': b'002d', b'00ad': b'002d', b'2011': b'002d'
 _SINGLE = re.compile(rb'^((<[0-9a-f]+>) (?:\2 )?<)(00a0|2010|00ad|2011)>', re.I | re.M)
 
 
+def _first_font_number(doc):
+    """A number no font name in the file uses yet. A file edited before still has the fonts of that edit, and PyMuPDF draws
+    with the old font when a name comes back, whatever font it is given."""
+    names = (f[4] for page in doc for f in page.get_fonts())
+    used = [int(m.group(1)) for m in (re.match(r'^e[cd](\d+)x', name or '') for name in names) if m]
+    return max(used, default=-1) + 1
+
+
 def _plain_letters(doc):
     """Fonts often draw a hyphen and a blank with the same shape as their typographic cousins, and MuPDF then notes the cousin.
     Make the text we drew read back as what was typed, so searching and copying find it."""
@@ -729,6 +753,79 @@ def _plan_cell(doc, pno, cells, cell, e, new_text):
             [(x, y, words, choice, size * scale, color, stroke) for x, y, words in rows])
 
 
+def put_back_links(page, before, cleared):
+    """Removing old words also removes the links on them. The new words keep the link, unless the text was cleared."""
+    left = {link['xref'] for link in page.get_links()}
+    for link in before:
+        spot = link['from']
+        if link['xref'] in left or any(box.contains((spot.tl + spot.br) / 2) for box in cleared):
+            continue
+        try:
+            page.insert_link(link)
+        except Exception as err:                              # an unusual link: the words matter more
+            print(f'[edit] page {page.number + 1}: a link was lost ({err})', file=sys.stderr)
+
+
+def clear_overlays(page, boxes):
+    """Remove the form fields and notes that touch a redaction. apply_redactions only cleans the page itself, so a filled field
+    would keep its words in the file and even show them on top of the box, and a highlight would keep its comment."""
+    from pymupdf import PDF_ANNOT_REDACT
+    touched = lambda thing: any(box.intersects(thing.rect) for box in boxes)
+    for field in [w for w in page.widgets() or [] if touched(w)]:
+        page.delete_widget(field)
+    for note in [a for a in page.annots() or [] if a.type[0] != PDF_ANNOT_REDACT and touched(a)]:
+        page.delete_annot(note)
+
+
+_SPOKEN = re.compile(rb'/ActualText\s*(?:<[0-9a-f\s]*>|\((?:\\.|[^\\()]|\((?:\\.|[^\\()])*\))*\))', re.I | re.S)
+
+
+def clear_spoken_text(page):
+    """A page can carry the words of a passage a second time, for copying and reading aloud. apply_redactions takes the letters
+    and leaves that copy, so it goes from every page that was redacted."""
+    doc = page.parent
+    for xref in {*page.get_contents(), *(x[0] for x in page.get_xobjects())}:
+        old = doc.xref_stream(xref) or b''
+        new = _SPOKEN.sub(b'', old)
+        if new != old:
+            doc.update_stream(xref, new)
+
+
+def clear_descriptions(doc, pages):
+    """The words of a redacted page can also sit in the document's structure, or in a list the page points to. Alternative
+    texts on other pages stay."""
+    here = {doc.page_xref(pno) for pno in pages}
+    for xref in range(1, doc.xref_length()):
+        try:
+            text = doc.xref_object(xref, compressed=True)
+            if re.search(r'/S\s*/', text) and re.search(r'/P \d+ 0 R', text) and doc.xref_get_key(xref, 'S')[0] == 'name':
+                kind, page = doc.xref_get_key(xref, 'Pg')
+                if kind != 'xref' or int(page.split()[0]) in here:
+                    for key in ('ActualText', 'Alt', 'E'):
+                        if doc.xref_get_key(xref, key)[0] != 'null':
+                            doc.xref_set_key(xref, key, 'null')
+            elif '/ActualText' in text:
+                doc.update_object(xref, _SPOKEN.sub(b'', text.encode('utf-8', 'surrogateescape')).decode('utf-8', 'surrogateescape'))
+        except Exception as err:                                  # a broken object nobody can read either
+            print(f'[redact] object {xref} was left as it is ({err})', file=sys.stderr)
+
+
+def _art_says_something(drawings, box):
+    """Whether line art under this box may be content, such as letters drawn as shapes, a signature or a chart, and not just the
+    ground behind it: a coloured page, a card or the lines of a table, whose pieces run on past the box."""
+    from pymupdf import Rect
+    for path in drawings:
+        if box.contains(path['rect']) or not box.intersects(Rect(path['rect']) + (-.1, -.1, .1, .1)):
+            continue                                              # goes with the box anyway, or is nowhere near it
+        for kind, *shape in path['items']:
+            points = Rect(shape[0]).quad if kind == 're' else shape[0] if kind == 'qu' else [p for p in shape if isinstance(p, tuple)]
+            xs, ys = [p[0] for p in points], [p[1] for p in points]
+            around = Rect(min(xs) - .1, min(ys) - .1, max(xs) + .1, max(ys) + .1)
+            if box.intersects(around) if kind == 'c' else box.contains(around):
+                return True
+    return False
+
+
 def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: list) -> list:
     """Text edits first (old text removed from the page, new text drawn at the same baseline), then
     redactions with true removal. Returns one report entry per edit, plus one per redaction that failed.
@@ -742,7 +839,7 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
             lines[ln['id']] = ln
         for cell in pg['cells']:
             cells[cell['id']] = cell
-    doc = pymupdf.open(input_pdf)
+    doc, bare = pymupdf.open(input_pdf), _open_bare(input_pdf)
     report = []
     work = {}                                            # page number -> planned edits
     cell_work = {}                                       # page number -> planned cells
@@ -801,12 +898,13 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
         report.append(_report(eid, 'applied', fontSource=main.source, fontName=main.name,
                               missing=missing, scale=fit.scale, note=note))
 
+    first = _first_font_number(doc)
     for pno in sorted({*work, *cell_work}):
         page, items, in_cells = doc[pno], work.get(pno, []), cell_work.get(pno, [])
         full = [cell for cell, _rows in in_cells if not cell['empty']]
         bands = []
         while full:
-            bands, hurt = table_cells.bands(page, full)
+            bands, hurt = table_cells.bands(bare[pno], full)
             beside = [cells[f'p{pno}c{n}'] for n in sorted(hurt)]
             again = [(cell, _plan_cell(doc, pno, cells, cell, {}, cell['text'])[1]) for cell in beside if cell['editable']]
             again = [(cell, rows) for cell, rows in again if rows]
@@ -822,7 +920,10 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
             # A thin band through the lower middle of the letters. Every old letter's box crosses it, but the lines above and
             # below, whose boxes overlap this one when text is set tightly (10 pt apart at 12 pt), do not.
             page.add_redact_annot(pymupdf.Rect(x0, oy - 0.26 * size, x1, oy - 0.14 * size), fill=False)     # no fill: the page keeps its own background
+        links = page.get_links()
         page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE)
+        cleared = [line['bbox'] for _eid, line, text, *_ in items if text is None] + [cell['box'] for cell, rows in in_cells if not rows]
+        put_back_links(page, links, [pymupdf.Rect(box) for box in cleared])
         for k, (_eid, line, text, drawn, scale, stroke) in enumerate(items):
             if text is None:
                 continue
@@ -831,13 +932,13 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
                 shown = psize * scale if scale == 1.0 else int(psize * scale * 10) / 10.0      # same rounding down as the fit
                 extra = {'render_mode': 2, 'border_width': stroke, 'fill': _hex_rgb01(color)} if stroke > 0 else {}
                 page.insert_text((x, line['origin'][1]), piece, fontsize=shown, color=_hex_rgb01(color),
-                                 fontname=choice.builtin or f'ed{pno}x{k}r{j}', fontfile=choice.fontfile, **extra)
+                                 fontname=choice.builtin or f'ed{first + pno}x{k}r{j}', fontfile=choice.fontfile, **extra)
                 x += _measure(choice, piece, shown)
 
         for k, (_cell, rows) in enumerate(in_cells):
             for x, y, words, choice, psize, color, stroke in rows:
                 extra = {'render_mode': 2, 'border_width': stroke, 'fill': _hex_rgb01(color)} if stroke > 0 else {}
-                page.insert_text((x, y), words, fontsize=psize, color=_hex_rgb01(color), fontname=choice.builtin or f'ec{pno}x{k}',
+                page.insert_text((x, y), words, fontsize=psize, color=_hex_rgb01(color), fontname=choice.builtin or f'ec{first + pno}x{k}',
                                  fontfile=choice.fontfile, **extra)
 
     by_page = {}
@@ -848,12 +949,25 @@ def apply_edit_job(input_pdf: str, output_pdf: str, edits: list, redactions: lis
             continue
         by_page.setdefault(pno, []).append(r)
     for pno, items in by_page.items():
-        page = doc[pno]
+        page, boxes = doc[pno], []
+        turn, back = page.rotation, page.derotation_matrix
+        page.set_rotation(0)                                      # PyMuPDF paints the box in the wrong place on a page that is both turned and cropped
+        art = page.get_cdrawings()
+        ground, content = pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED, pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED
         for r in items:
-            box = pymupdf.Rect(*r['bbox']) * page.derotation_matrix                     # the box is where it shows on screen; the page content is unrotated
+            box = pymupdf.Rect(*r['bbox']) * back                     # the box is where it shows on screen; the page content is unrotated
             box.normalize()
-            page.add_redact_annot(box, fill=_hex_rgb01(r.get('color', '#000000')))
-        page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS, graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED)
+            boxes.append((box, _hex_rgb01(r.get('color', '#000000')), content if _art_says_something(art, box) else ground))
+        clear_overlays(page, [box for box, *_ in boxes])
+        for kind in sorted({kind for *_, kind in boxes}, reverse=True):      # a removed drawing goes whole, so the ground is only taken when it must be
+            for box, fill, which in boxes:
+                if which == kind:
+                    page.add_redact_annot(box, fill=fill)
+            page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS, graphics=kind)
+        clear_spoken_text(page)
+        page.set_rotation(turn)
+    if by_page:
+        clear_descriptions(doc, by_page)
 
     try:
         _plain_letters(doc)

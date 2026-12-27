@@ -77,6 +77,9 @@ function cleanup(dir) {
   try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
 }
 
+// Temporary files of a job go in its own folder. A job that is stopped cannot tidy up after itself, but its folder is removed.
+const tempIn = dir => ({ ...process.env, TMPDIR: dir });
+
 // When the browser hangs up before the answer is sent (the person pressed Cancel, or closed the
 // tab), stop the job straight away. Otherwise it keeps running for minutes on a small machine
 // and slows down the next person. Set job.child to the process once it has started.
@@ -151,7 +154,7 @@ function convertWithKeepAlive(req, res, type, ext) {
   console.log(`[exec] python3 ${scriptPath} ${type} ${inFile} ${outFile}`);
 
   const guard = abandonGuard(res, heartbeat, tmpDir);
-  guard.child = execFile('python3', [scriptPath, type, inFile, outFile], { timeout: 180000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
+  guard.child = execFile('python3', [scriptPath, type, inFile, outFile], { env: tempIn(tmpDir), timeout: 180000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
     clearInterval(heartbeat);
     if (stdout) console.log(`[stdout] ${stdout}`);
     if (stderr && !err) console.log(`[stderr] ${stderr}`);          // a failure is logged by failJob
@@ -233,7 +236,7 @@ app.post('/encrypt', checkApiKey, rateLimit, receiveFile, (req, res) => {
   const scriptPath = path.join(__dirname, 'convert.py');
 
   const guard = abandonGuard(res, heartbeat, tmpDir);
-  guard.child = execFile('python3', [scriptPath, 'encrypt', inFile, outFile], { timeout: 60000 }, (err, stdout, stderr) => {
+  guard.child = execFile('python3', [scriptPath, 'encrypt', inFile, outFile], { env: tempIn(tmpDir), timeout: 60000 }, (err, stdout, stderr) => {
     clearInterval(heartbeat);
     if (err || !fs.existsSync(outFile)) {
       cleanup(tmpDir);
@@ -282,7 +285,7 @@ app.post('/decrypt', checkApiKey, rateLimit, receiveFile, (req, res) => {
 
   const guard = abandonGuard(res, heartbeat, tmpDir);
   const tryDecrypt = (i) => {
-    guard.child = execFile('python3', [scriptPath, 'decrypt', inFile, outFile], { timeout: 60000 }, (err, stdout, stderr) => {
+    guard.child = execFile('python3', [scriptPath, 'decrypt', inFile, outFile], { env: tempIn(tmpDir), timeout: 60000 }, (err, stdout, stderr) => {
     const failed = err || !fs.existsSync(outFile);
     if (failed && friendlyError(stderr, err, 'decrypt') === 'Incorrect password.' && i + 1 < candidates.length) return tryDecrypt(i + 1);
     clearInterval(heartbeat);
@@ -324,7 +327,7 @@ app.post('/edit-text/extract', checkApiKey, rateLimit, receiveFile, (req, res) =
 
   const scriptPath = path.join(__dirname, 'convert.py');
   const guard = abandonGuard(res, heartbeat, tmpDir);
-  guard.child = execFile('python3', [scriptPath, 'extract-text', inFile, outFile], { timeout: 60000 }, (err, stdout, stderr) => {
+  guard.child = execFile('python3', [scriptPath, 'extract-text', inFile, outFile], { env: tempIn(tmpDir), timeout: 60000 }, (err, stdout, stderr) => {
     clearInterval(heartbeat);
     if (err || !fs.existsSync(outFile)) {
       cleanup(tmpDir);
@@ -369,7 +372,7 @@ app.post('/edit-text/apply', checkApiKey, rateLimit, receiveFile, (req, res) => 
 
   const scriptPath = path.join(__dirname, 'convert.py');
   const guard = abandonGuard(res, heartbeat, tmpDir);
-  guard.child = execFile('python3', [scriptPath, 'apply-text-edits', inFile, outFile, editsFile], { timeout: 120000 }, (err, stdout, stderr) => {
+  guard.child = execFile('python3', [scriptPath, 'apply-text-edits', inFile, outFile, editsFile], { env: tempIn(tmpDir), timeout: 120000 }, (err, stdout, stderr) => {
     clearInterval(heartbeat);
     if (err || !fs.existsSync(outFile)) {
       cleanup(tmpDir);
@@ -412,7 +415,7 @@ app.post('/redact/apply', checkApiKey, rateLimit, receiveFile, (req, res) => {
 
   const scriptPath = path.join(__dirname, 'convert.py');
   const guard = abandonGuard(res, heartbeat, tmpDir);
-  guard.child = execFile('python3', [scriptPath, 'redact', inFile, outFile, redFile], { timeout: 120000 }, (err, stdout, stderr) => {
+  guard.child = execFile('python3', [scriptPath, 'redact', inFile, outFile, redFile], { env: tempIn(tmpDir), timeout: 120000 }, (err, stdout, stderr) => {
     clearInterval(heartbeat);
     if (err || !fs.existsSync(outFile)) {
       cleanup(tmpDir);
@@ -461,7 +464,7 @@ function runEditJob(req, res, mode) {
   const heartbeat = setInterval(() => { try { res.write(' '); } catch (_) { clearInterval(heartbeat); } }, 5000);
 
   const guard = abandonGuard(res, heartbeat, tmpDir);
-  guard.child = execFile('python3', args, { timeout: apply ? 120000 : 60000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
+  guard.child = execFile('python3', args, { env: tempIn(tmpDir), timeout: apply ? 120000 : 60000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
     clearInterval(heartbeat);
     if (err || !fs.existsSync(outFile)) {
       cleanup(tmpDir);

@@ -837,6 +837,236 @@ class SubsetReuseTests(unittest.TestCase):
         self.assertEqual(edit_engine.choose_font(doc, 0, line, 'Hello', False, False).source, 'substitute')
 
 
+class EditedBeforeTests(unittest.TestCase):
+    """A saved file is opened and edited again. The fonts of the first edit are still in it."""
+
+    def test_a_second_edit_is_drawn_in_its_own_font(self):
+        def draw(page, _i):
+            page.insert_text((72, 100), 'First line', fontsize=14, fontname='helv')
+            page.insert_text((72, 200), 'Second line', fontsize=14, fontname='cour')
+        path = make_pdf(draw)
+        again, last = path + '.1.pdf', path + '.2.pdf'
+        self.addCleanup(lambda: [os.remove(p) for p in (again, last) if os.path.exists(p)])
+        edit_engine.apply_edit_job(path, again, [{'id': 'p0l0', 'page': 0, 'newText': 'First change'}], [])
+        line = next(ln for ln in edit_engine.extract_lines(again)['pages'][0]['lines'] if 'Second' in ln['text'])
+        edit_engine.apply_edit_job(again, last, [{'id': line['id'], 'page': 0, 'newText': 'Second change'}], [])
+        fonts = {ln['text']: ln['font'] for ln in edit_engine.extract_lines(last)['pages'][0]['lines']}
+        self.assertEqual(fonts, {'First change': 'LiberationSans', 'Second change': 'LiberationMono'})
+
+
+class FormFieldTests(unittest.TestCase):
+    """What was typed into a form field or a note is not part of the page, so an edit cannot replace it."""
+
+    def test_a_filled_field_and_a_note_are_not_offered_as_lines(self):
+        def draw(page, _i):
+            page.insert_text((72, 60), 'Name', fontsize=11)
+            field = pymupdf.Widget()
+            field.field_type, field.field_name, field.field_value = pymupdf.PDF_WIDGET_TYPE_TEXT, 'name', 'Made Up'
+            field.rect = pymupdf.Rect(72, 85, 250, 105)
+            page.add_widget(field)
+            page.add_freetext_annot((72, 285, 250, 305), 'A typed note')
+        self.assertEqual([ln['text'] for ln in edit_engine.extract_lines(make_pdf(draw))['pages'][0]['lines']], ['Name'])
+
+    def test_an_empty_cell_with_a_field_in_it_is_left_to_the_field(self):
+        def draw(page, _i):
+            for x in (50, 150, 250):
+                page.draw_line((x, 50), (x, 90))
+            for y in (50, 70, 90):
+                page.draw_line((50, y), (250, y))
+            page.insert_text((54, 64), 'Name')
+            field = pymupdf.Widget()
+            field.field_type, field.field_name, field.field_value = pymupdf.PDF_WIDGET_TYPE_TEXT, 'name', 'Made Up'
+            field.rect = pymupdf.Rect(152, 52, 248, 68)
+            page.add_widget(field)
+        cells = edit_engine.extract_lines(make_pdf(draw))['pages'][0]['cells']
+        self.assertEqual([(c['text'], c['editable'], c['reason']) for c in cells],
+                         [('Name', True, None), ('', False, 'form-field'), ('', True, None), ('', True, None)])
+
+
+def words_left_in(path, words):
+    """Whether any object of the file, in use or not, still holds the words."""
+    with pymupdf.open(path) as doc:
+        for xref in range(1, doc.xref_length()):
+            held = doc.xref_object(xref).encode() + (doc.xref_stream(xref) or b'' if doc.xref_is_stream(xref) else b'')
+            if words.encode() in held or words.encode().hex().encode() in held.lower():
+                return True
+    return False
+
+
+class RedactionLeavesNothingTests(unittest.TestCase):
+    BOX = {'page': 0, 'bbox': [60, 80, 300, 110], 'color': '#000000'}
+
+    def redact(self, draw):
+        """The file after both ways of redacting: the workspace's, and the older route's."""
+        return self.redact_file(make_pdf(draw))
+
+    def redact_file(self, path):
+        import json
+        import convert
+        self.assertTrue(words_left_in(path, 'SECRETWORD'))
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        new, old, boxes = (os.path.join(folder.name, name) for name in ('new.pdf', 'old.pdf', 'boxes.json'))
+        edit_engine.apply_edit_job(path, new, [], [self.BOX])
+        with open(boxes, 'w') as f:
+            json.dump([self.BOX], f)
+        convert.redact_apply(path, old, boxes)
+        return new, old
+
+    def test_the_words_are_nowhere_in_the_file(self):
+        for path in self.redact(lambda p, i: p.insert_text((72, 100), 'SECRETWORD')):
+            self.assertFalse(words_left_in(path, 'SECRETWORD'), path)
+
+    def test_a_filled_form_field_goes_and_other_fields_stay(self):
+        def draw(page, _i):
+            for name, value, y in (('a', 'SECRETWORD', 85), ('b', 'Stays', 185)):
+                field = pymupdf.Widget()
+                field.field_type, field.field_name, field.field_value = pymupdf.PDF_WIDGET_TYPE_TEXT, name, value
+                field.rect = pymupdf.Rect(72, y, 250, y + 20)
+                page.add_widget(field)
+        for path in self.redact(draw):
+            self.assertFalse(words_left_in(path, 'SECRETWORD'), path)
+            with pymupdf.open(path) as doc:
+                self.assertEqual([w.field_value for w in doc[0].widgets()], ['Stays'])
+
+    def test_the_comment_of_a_highlight_goes(self):
+        def draw(page, _i):
+            page.insert_text((72, 100), 'hello there')
+            mark = page.add_highlight_annot((72, 85, 150, 105))
+            mark.set_info(content='SECRETWORD')
+            mark.update()
+        for path in self.redact(draw):
+            self.assertFalse(words_left_in(path, 'SECRETWORD'), path)
+
+    def test_the_copy_kept_for_reading_aloud_goes(self):
+        def draw(page, _i):
+            page.insert_text((72, 100), 'abc')
+            page.insert_text((72, 300), 'stays')
+            xref = page.get_contents()[0]
+            page.parent.update_stream(xref, b'/Span <</ActualText (SECRETWORD \\(two\\))>> BDC\n' + page.parent.xref_stream(xref) + b'\nEMC')
+        for path in self.redact(draw):
+            self.assertFalse(words_left_in(path, 'SECRETWORD'), path)
+            with pymupdf.open(path) as doc:
+                self.assertEqual(doc[0].get_text().strip(), 'stays')
+
+
+    def test_a_value_kept_above_the_field_goes(self):
+        def draw(page, _i):
+            field = pymupdf.Widget()
+            field.field_type, field.field_name, field.field_value, field.rect = pymupdf.PDF_WIDGET_TYPE_TEXT, 'a', 'x', pymupdf.Rect(72, 85, 250, 105)
+            page.add_widget(field)
+            doc, xref = page.parent, next(page.widgets()).xref
+            parent = doc.get_new_xref()
+            doc.update_object(parent, f'<</FT/Tx/T(a)/V(SECRETWORD)/DV(SECRETWORD)/Kids[{xref} 0 R]>>')
+            for key, value in (('Parent', f'{parent} 0 R'), ('V', 'null'), ('T', 'null')):
+                doc.xref_set_key(xref, key, value)
+            doc.xref_set_key(doc.pdf_catalog(), 'AcroForm/Fields', f'[{parent} 0 R]')
+        for path in self.redact(draw):
+            self.assertFalse(words_left_in(path, 'SECRETWORD'), path)
+
+    def test_descriptions_of_the_page_go_and_those_of_other_pages_stay(self):
+        def draw(page, i):
+            page.insert_text((72, 100), 'abc')
+            if i == 0:
+                return
+            doc = page.parent
+            top, first, second, listed = (doc.get_new_xref() for _ in range(4))
+            doc.update_object(first, f'<</Type/StructElem/S/Span/P {top} 0 R/Pg {doc.page_xref(0)} 0 R/ActualText(SECRETWORD)/Alt(SECRETWORD)/K 0>>')
+            doc.update_object(second, f'<</Type/StructElem/S/Figure/P {top} 0 R/Pg {doc.page_xref(1)} 0 R/Alt(A photo of the yard)/K 0>>')
+            doc.update_object(top, f'<</Type/StructTreeRoot/K[{first} 0 R {second} 0 R]>>')
+            doc.xref_set_key(doc.pdf_catalog(), 'StructTreeRoot', f'{top} 0 R')
+            doc.update_object(listed, '<</ActualText(SECRETWORD)>>')
+            doc.xref_set_key(int(doc.xref_get_key(doc.page_xref(0), 'Resources')[1].split()[0]), 'Properties', f'<</MC0 {listed} 0 R>>')
+        path = make_pdf(draw, pages=2)
+        for new in self.redact_file(path):
+            self.assertFalse(words_left_in(new, 'SECRETWORD'), new)
+            self.assertTrue(words_left_in(new, 'A photo of the yard'), new)
+
+
+class RedactTurnedPageTests(unittest.TestCase):
+    def test_the_box_covers_the_words_on_a_turned_and_cropped_page(self):
+        for turn in (0, 90, 180, 270):
+            def draw(page, _i):
+                page.insert_text((200, 300), 'hidden', fontsize=20)
+                page.set_cropbox(pymupdf.Rect(100, 150, 500, 650))
+                page.set_rotation(turn)
+            path = make_pdf(draw)
+            with pymupdf.open(path) as doc:
+                box = (pymupdf.Rect(doc[0].get_text('words')[0][:4]) * doc[0].rotation_matrix).normalize()
+            out = path.replace('in.pdf', 'out.pdf')
+            edit_engine.apply_edit_job(path, out, [], [{'page': 0, 'bbox': list(box), 'color': '#ff0000'}])
+            with pymupdf.open(out) as doc, self.subTest(turn=turn):
+                middle = (box.tl + box.br) / 2
+                self.assertEqual(doc[0].get_pixmap().pixel(int(middle.x), int(middle.y))[:3], (255, 0, 0))
+                self.assertEqual((doc[0].rotation, doc[0].get_text().strip()), (turn, ''))
+
+
+class LinkTests(unittest.TestCase):
+    def test_changed_words_keep_their_link_and_cleared_words_lose_it(self):
+        def draw(page, i):
+            for n, y in enumerate((100, 200, 300)):
+                page.insert_text((72, y), f'Line {n} of page {i}', fontsize=12)
+                box = pymupdf.Rect(72, y - 12, 160, y + 4)
+                page.insert_link({'kind': pymupdf.LINK_URI, 'uri': f'https://example.test/{n}', 'from': box} if n != 1 else
+                                 {'kind': pymupdf.LINK_GOTO, 'page': 0, 'to': pymupdf.Point(0, 50), 'from': box})
+            page.set_cropbox(pymupdf.Rect(20, 30, 600, 700))
+        path = make_pdf(draw, pages=2)
+        out = path + '.out.pdf'
+        self.addCleanup(lambda: os.remove(out))
+        with pymupdf.open(path) as doc:
+            before = [(link['kind'], link.get('uri'), link['from'].round()) for link in doc[1].get_links()]
+        edits = [{'id': f'p1l{n}', 'page': 1, 'newText': text} for n, text in enumerate(('Other words', 'More words', ''))]
+        edit_engine.apply_edit_job(path, out, edits, [])
+        with pymupdf.open(out) as doc:
+            links = doc[1].get_links()
+            self.assertEqual([(link['kind'], link.get('uri'), link['from'].round()) for link in links], before[:2])
+            self.assertEqual(links[1]['page'], 0)
+
+
+class RedactOverDrawingsTests(unittest.TestCase):
+    def redact(self, draw, box, turn=0):
+        path = make_pdf(draw)
+        with pymupdf.open(path) as doc:
+            doc[0].set_rotation(turn)
+            shown = pymupdf.Rect(box) * doc[0].rotation_matrix
+            shown.normalize()
+            doc.save(path + '.in.pdf')
+        out = path + '.out.pdf'
+        self.addCleanup(lambda: [os.remove(p) for p in (path + '.in.pdf', out)])
+        edit_engine.apply_edit_job(path + '.in.pdf', out, [], [{'page': 0, 'bbox': list(shown), 'color': '#000000'}])
+        doc = pymupdf.open(out)
+        self.addCleanup(doc.close)
+        doc[0].set_rotation(0)
+        return doc[0]
+
+    def test_a_coloured_page_and_the_lines_of_a_table_stay(self):
+        def draw(page, _i):
+            page.draw_rect(page.rect, color=None, fill=(0, 0, .5))
+            grid = page.new_shape()
+            for k in range(4):
+                grid.draw_line((50, 100 + k * 20), (350, 100 + k * 20))
+                grid.draw_line((50 + k * 100, 100), (50 + k * 100, 160))
+            grid.finish(color=(1, 1, 0))
+            grid.commit()
+            page.insert_text((154, 134), 'Secret', fontsize=11, color=(1, 1, 1))
+        for turn in (0, 90):
+            page = self.redact(draw, (145, 122, 200, 138), turn)
+            picture = page.get_pixmap()
+            self.assertEqual(picture.pixel(500, 700), (0, 0, 127), turn)          # the ground of the page
+            self.assertGreater(picture.pixel(300, 120)[0], 100, turn)             # a line of the table
+            self.assertEqual(picture.pixel(170, 130), (0, 0, 0), turn)
+            self.assertNotIn('Secret', page.get_text())
+
+    def test_a_signature_half_under_the_box_goes_whole(self):
+        def draw(page, _i):
+            page.draw_bezier((100, 100), (130, 60), (160, 140), (200, 100))
+            page.draw_polyline([(100, 300), (110, 290), (120, 300), (130, 290), (200, 300)])
+        for box, left in (((90, 80, 150, 120), 290), ((90, 280, 150, 310), 60)):
+            kept = [d for d in self.redact(draw, box).get_drawings() if d['type'] == 's']
+            self.assertEqual(len(kept), 1)
+            self.assertAlmostEqual(kept[0]['rect'].y0, left, delta=10)
+
+
 class LongFontNameTests(unittest.TestCase):
     def test_a_name_cut_at_24_characters_still_finds_its_page_font(self):
         self.assertTrue(edit_engine._same_font(edit_engine._clean('FranklinGothic-BookItali'),
